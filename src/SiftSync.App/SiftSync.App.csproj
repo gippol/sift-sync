@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>SiftSync</AssemblyName>
+    <RootNamespace>SiftSync.App</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>SiftSync</Product>
+    <Description>Selective one-way folder sync manager</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SiftSync.Core\SiftSync.Core.csproj" />
+  </ItemGroup>
+
+</Project>

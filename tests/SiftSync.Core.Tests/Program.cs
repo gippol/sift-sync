@@ -1,0 +1,863 @@
+using SiftSync.Core.Models;
+using SiftSync.Core.Services;
+
+var passed = 0;
+var failed = 0;
+
+async Task RunTest(string name, Func<Task> test)
+{
+    try
+    {
+        await test();
+        Console.WriteLine($"[PASS] {name}");
+        passed++;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[FAIL] {name}: {ex.Message}");
+        failed++;
+    }
+}
+
+static void Assert(bool condition, string message)
+{
+    if (!condition)
+    {
+        throw new Exception(message);
+    }
+}
+
+static string CreateTempDir(string prefix)
+{
+    var dir = Path.Combine(Path.GetTempPath(), $"siftsync-test-{prefix}-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(dir);
+    return dir;
+}
+
+static void CleanupDir(string dir)
+{
+    try
+    {
+        if (Directory.Exists(dir))
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+    catch
+    {
+        // Ignore cleanup errors
+    }
+}
+
+await RunTest("SelectionResolver: nested include/exclude longest prefix wins", () =>
+{
+    var profile = new SyncProfile();
+    SelectionResolver.SetSelection(profile, "src", true);
+    Assert(SelectionResolver.IsPathSelected(profile, "src/App.cs"), "src/App.cs should be selected");
+
+    SelectionResolver.SetSelection(profile, "src/Internal", false);
+    Assert(!SelectionResolver.IsPathSelected(profile, "src/Internal/Secret.cs"), "src/Internal/Secret.cs should be unselected");
+    Assert(SelectionResolver.IsPathSelected(profile, "src/App.cs"), "src/App.cs should remain selected");
+
+    SelectionResolver.SetSelection(profile, "src/Internal/PublicDto.cs", true);
+    Assert(SelectionResolver.IsPathSelected(profile, "src/Internal/PublicDto.cs"), "Re-included deep file should be selected");
+    Assert(!SelectionResolver.IsPathSelected(profile, "src/Internal/Secret.cs"), "Sibling should stay unselected");
+
+    SelectionResolver.SetSelection(profile, "src/Internal/PublicDto.cs", false);
+    Assert(!SelectionResolver.IsPathSelected(profile, "src/Internal/PublicDto.cs"), "Re-unchecked deep file should be unselected");
+    Assert(!profile.IncludedPaths.Contains("src/Internal/PublicDto.cs"), "Should clean up redundant included entry");
+
+    SelectionResolver.SetSelection(profile, "src", false);
+    Assert(profile.IncludedPaths.Count == 0 && profile.ExcludedPaths.Count == 0, "Unchecking ancestor should clear descendants");
+    return Task.CompletedTask;
+});
+
+await RunTest("ExclusionMatcher: default secrets, folders, and .gitignore", () =>
+{
+    var tempDir = CreateTempDir("excl");
+    try
+    {
+        File.WriteAllText(Path.Combine(tempDir, ".gitignore"), "# comment\ncustom-ignored/\n*.secret\n!keep.secret\n");
+        var matcher = new ExclusionMatcher(
+            SyncProfile.CreateDefaultExcludePatterns(),
+            tempDir,
+            respectGitIgnore: true,
+            autoExcludedRelativeSubpath: "llm-out");
+
+        Assert(matcher.IsExcluded(".env", false, out _), ".env should be excluded");
+        Assert(matcher.IsExcluded("api/.env.production", false, out _), ".env.* should be excluded");
+        Assert(matcher.IsExcluded("node_modules/react/index.js", false, out _), "node_modules child should be excluded");
+        Assert(matcher.IsExcluded("certs/private.key", false, out _), "*.key should be excluded");
+        Assert(matcher.IsExcluded(".npmrc", false, out _), ".npmrc should be excluded");
+        Assert(matcher.IsExcluded("custom-ignored/data.txt", false, out _), ".gitignore dir should be excluded");
+        Assert(matcher.IsExcluded("foo/bar.secret", false, out _), ".gitignore glob should be excluded");
+        Assert(!matcher.IsExcluded("keep.secret", false, out _), ".gitignore negation should un-exclude within .gitignore scope");
+        Assert(matcher.IsExcluded("llm-out/copied.cs", false, out _), "Auto-excluded destination subpath should be excluded");
+        Assert(!matcher.IsExcluded("src/Services/UserService.cs", false, out _), "Normal source file should NOT be excluded");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: .gitignore negation CANNOT override user security rules or nested destination", () =>
+{
+    var tempDir = CreateTempDir("sec-excl");
+    try
+    {
+        // Malicious repo .gitignore tries to force-include .env, *.key, and nested destination
+        File.WriteAllText(Path.Combine(tempDir, ".gitignore"), "!.env\n!*.key\n!/llm-out\n!llm-out/**\n");
+        var matcher = new ExclusionMatcher(
+            SyncProfile.CreateDefaultExcludePatterns(),
+            tempDir,
+            respectGitIgnore: true,
+            autoExcludedRelativeSubpath: "llm-out");
+
+        Assert(matcher.IsExcluded(".env", false, out _), ".gitignore !.env MUST NOT bypass user exclusion");
+        Assert(matcher.IsExcluded("secrets/prod.key", false, out _), ".gitignore !*.key MUST NOT bypass user exclusion");
+        Assert(matcher.IsExcluded("llm-out/file.cs", false, out _), ".gitignore !/llm-out MUST NOT bypass recursion lock");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: PathNormalizer drive roots, invalid chars, and protected destination guards", () =>
+{
+    Assert(PathNormalizer.TryNormalizeFullPath(@"C:\", out var cRoot, out _) && cRoot == @"C:\", "Drive root must preserve trailing slash");
+    Assert(PathNormalizer.IsSubPathOf(@"C:\projects\app", @"C:\"), "Subpath of drive root must be detected");
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"C:\bad*path|name", out _, out _), "Invalid characters/wildcards must fail cleanly without throwing");
+    Assert(!PathNormalizer.TryNormalizeFullPath("relative/path", out _, out _), "Relative path must be rejected");
+
+    var tempSrc = CreateTempDir("guard-src");
+    try
+    {
+        var engine = new SyncEngine();
+
+        var driveRootCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = @"C:\" });
+        Assert(driveRootCheck.IsBlocked, "Drive root C:\\ must be blocked as destination");
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            var homeCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = userProfile });
+            Assert(homeCheck.IsBlocked, "UserProfile root must be blocked as destination");
+        }
+
+        var invalidDestCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = @"C:\invalid*dest?" });
+        Assert(invalidDestCheck.IsBlocked, "Invalid destination path must block cleanly instead of throwing");
+    }
+    finally
+    {
+        CleanupDir(tempSrc);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: ExclusionMatcher ReDoS hardening finishes fast", () =>
+{
+    var tempDir = CreateTempDir("redos");
+    try
+    {
+        File.WriteAllText(Path.Combine(tempDir, ".gitignore"), "a****a****a****a****a****a****b\n");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var matcher = new ExclusionMatcher(["a*a*a*a*a*a*a*b"], tempDir, respectGitIgnore: true);
+        _ = matcher.IsExcluded(new string('a', 60) + "c", false, out _);
+        sw.Stop();
+        Assert(sw.ElapsedMilliseconds < 1500, $"Pathological pattern took too long: {sw.ElapsedMilliseconds}ms");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("SyncEngine: path safety validation", () =>
+{
+    var tempDir = CreateTempDir("safety");
+    try
+    {
+        var engine = new SyncEngine();
+        var subDir = Path.Combine(tempDir, "nested");
+        Directory.CreateDirectory(subDir);
+
+        var same = engine.ValidatePaths(new SyncProfile { SourcePath = tempDir, DestinationPath = tempDir });
+        Assert(same.IsBlocked, "Same source and destination must be blocked");
+
+        var srcInsideDest = engine.ValidatePaths(new SyncProfile { SourcePath = subDir, DestinationPath = tempDir });
+        Assert(srcInsideDest.IsBlocked, "Source inside destination must be blocked");
+
+        var destInsideSrc = engine.ValidatePaths(new SyncProfile { SourcePath = tempDir, DestinationPath = subDir });
+        Assert(!destInsideSrc.IsBlocked, "Destination inside source should be allowed safely");
+        Assert(destInsideSrc.RelativeDestinationInsideSource == "nested", "Should identify nested relative path");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("SyncEngine: selective one-way sync, same-size rapid update detection, and orphan cleanup", async () =>
+{
+    var root = CreateTempDir("sync");
+    try
+    {
+        var src = Path.Combine(root, "src-repo");
+        var dst = Path.Combine(root, "llm-folder");
+        Directory.CreateDirectory(Path.Combine(src, "src"));
+        Directory.CreateDirectory(Path.Combine(src, "secrets"));
+        Directory.CreateDirectory(Path.Combine(src, "node_modules", "pkg"));
+
+        File.WriteAllText(Path.Combine(src, "src", "Program.cs"), "const mode = \"dev\";");
+        File.WriteAllText(Path.Combine(src, "src", "Helper.cs"), "public class Helper {}");
+        File.WriteAllText(Path.Combine(src, "src", ".env"), "API_KEY=DO_NOT_LEAK");
+        File.WriteAllText(Path.Combine(src, "secrets", "notes.txt"), "private");
+        File.WriteAllText(Path.Combine(src, "node_modules", "pkg", "index.js"), "module.exports = 1;");
+
+        var profile = new SyncProfile
+        {
+            Name = "TestRepo",
+            SourcePath = src,
+            DestinationPath = dst,
+            CleanOrphansInDestination = true,
+            UseContentHashCheck = true
+        };
+        SelectionResolver.SetSelection(profile, "src", true);
+
+        var engine = new SyncEngine();
+        var scan1 = engine.Scan(profile);
+        Assert(scan1.Summary.SelectedFiles == 2, $"Expected 2 selected files, got {scan1.Summary.SelectedFiles}");
+        Assert(scan1.Summary.MissingInTargetFiles == 2, "Both selected files should be missing in target");
+        Assert(scan1.Summary.ExcludedFiles >= 1, "Excluded files should be counted");
+
+        var res1 = await engine.SynchronizeAsync(profile);
+        Assert(res1.CopiedCount == 2 && res1.ErrorCount == 0, $"Expected 2 copied, got {res1.CopiedCount}, errors={res1.ErrorCount}");
+        Assert(File.Exists(Path.Combine(dst, "src", "Program.cs")), "Program.cs should exist in destination");
+        Assert(!File.Exists(Path.Combine(dst, "src", ".env")), ".env MUST NOT be copied");
+        Assert(!File.Exists(Path.Combine(dst, "secrets", "notes.txt")), "Unselected file MUST NOT be copied");
+
+        var scan2 = engine.Scan(profile);
+        Assert(scan2.Summary.SyncedFiles == 2 && scan2.Summary.PendingCopyCount == 0, "All selected files should now be synced");
+
+        // Rapid same-size edit within <1s ("dev" -> "prd", identical byte length!)
+        await Task.Delay(50);
+        File.WriteAllText(Path.Combine(src, "src", "Program.cs"), "const mode = \"prd\";");
+        var scan3 = engine.Scan(profile);
+        Assert(scan3.Summary.OutOfSyncFiles == 1, "Rapid same-size edit within 2s MUST be detected as OutOfSync");
+
+        var res2 = await engine.SynchronizeAsync(profile);
+        Assert(res2.CopiedCount == 1, "Only modified file should be copied");
+        Assert(File.ReadAllText(Path.Combine(dst, "src", "Program.cs")).Contains("\"prd\""), "Destination should have updated content");
+
+        // Uncheck Helper.cs -> becomes orphan in destination -> deleted on sync
+        SelectionResolver.SetSelection(profile, "src/Helper.cs", false);
+        var scan4 = engine.Scan(profile);
+        Assert(scan4.Summary.OrphanFilesInTarget == 1, "Unchecked file should be detected as orphan");
+
+        var res3 = await engine.SynchronizeAsync(profile);
+        Assert(res3.DeletedCount == 1, "Orphan file should be deleted");
+        Assert(!File.Exists(Path.Combine(dst, "src", "Helper.cs")), "Helper.cs should be removed from destination");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("SyncEngine: destination nested inside source does not recurse", async () =>
+{
+    var src = CreateTempDir("nested");
+    try
+    {
+        var dst = Path.Combine(src, "llm-export");
+        File.WriteAllText(Path.Combine(src, "README.md"), "# Hello");
+
+        var profile = new SyncProfile
+        {
+            Name = "NestedTest",
+            SourcePath = src,
+            DestinationPath = dst
+        };
+        SelectionResolver.SetSelection(profile, ".", true);
+
+        var engine = new SyncEngine();
+        var res1 = await engine.SynchronizeAsync(profile);
+        Assert(res1.CopiedCount == 1 && res1.ErrorCount == 0, "Should copy README.md once");
+
+        var res2 = await engine.SynchronizeAsync(profile);
+        Assert(res2.CopiedCount == 0 && res2.DeletedCount == 0, "Second sync should be a clean no-op with no recursion");
+        Assert(!Directory.Exists(Path.Combine(dst, "llm-export")), "Must never recursively copy destination into itself");
+    }
+    finally
+    {
+        CleanupDir(src);
+    }
+});
+
+await RunTest("ProfileStore: save, reload, and null-list sanitization", () =>
+{
+    var tempDir = CreateTempDir("store");
+    try
+    {
+        var file = Path.Combine(tempDir, "settings.json");
+        var store = new ProfileStore(file);
+        var p = new SyncProfile
+        {
+            Name = "My Project",
+            SourcePath = @"C:\src",
+            DestinationPath = @"C:\llm"
+        };
+        SelectionResolver.SetSelection(p, "src", true);
+
+        store.Save(new AppSettings
+        {
+            Profiles = [p],
+            SelectedProfileId = p.Id,
+            MinimizeToTrayOnClose = true,
+            GlobalAutoSyncPaused = false
+        });
+
+        var loaded = store.Load();
+        Assert(loaded.Profiles.Count == 1, "Should reload 1 profile");
+        Assert(loaded.Profiles[0].Name == "My Project", "Profile name should match");
+        Assert(loaded.Profiles[0].IncludedPaths.Contains("src"), "Included paths should persist");
+
+        // Malformed JSON with null arrays should sanitize safely
+        File.WriteAllText(file, """{"Profiles":[{"Name":null,"IncludedPaths":null,"ExcludedPaths":null,"ExcludePatterns":null}]}""");
+        var sanitized = store.Load();
+        Assert(sanitized.Profiles.Count == 1, "Should load sanitized profile");
+        Assert(sanitized.Profiles[0].IncludedPaths is not null, "IncludedPaths should be non-null");
+        Assert(sanitized.Profiles[0].ExcludePatterns.Count > 0, "Null ExcludePatterns should fall back to safe defaults");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("ProfileWatcher: debounced change detection and exclusion filtering", async () =>
+{
+    var src = CreateTempDir("watcher");
+    try
+    {
+        var profile = new SyncProfile
+        {
+            Name = "WatchTest",
+            SourcePath = src,
+            DestinationPath = Path.Combine(src, "llm-out")
+        };
+
+        var tcs = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var watcher = new ProfileWatcher(profile.Id, debounceMs: 150);
+        watcher.ChangesDetected += (_, id) => tcs.TrySetResult(id);
+        watcher.Start(profile);
+
+        // Excluded file should be ignored
+        File.WriteAllText(Path.Combine(src, ".env"), "SECRET=1");
+        await Task.Delay(250);
+        Assert(!tcs.Task.IsCompleted, "Excluded .env change should not trigger watcher");
+
+        // Regular file should trigger
+        File.WriteAllText(Path.Combine(src, "Main.cs"), "class Main {}");
+        var completed = await Task.WhenAny(tcs.Task, Task.Delay(3000));
+        Assert(completed == tcs.Task && tcs.Task.Result == profile.Id, "Regular file change should trigger debounced event");
+    }
+    finally
+    {
+        CleanupDir(src);
+    }
+});
+
+await RunTest("Security: reject UNC, device prefixes, ADS, reserved names, traversal, and sensitive destinations", () =>
+{
+    // Device prefixes & UNC bypass attempts
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"\\?\C:\Windows", out _, out _), @"\\?\ device prefix must be rejected");
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"\\.\C:\Windows", out _, out _), @"\\.\ device prefix must be rejected");
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"\\evil-server\share\dir", out _, out _), "UNC path must be rejected");
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"C:\temp\file.txt:hidden", out _, out _), "NTFS ADS colon must be rejected");
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"C:\temp\CON", out _, out _), "Reserved device name CON must be rejected");
+    Assert(!PathNormalizer.TryNormalizeFullPath(@"C:\temp\NUL.txt", out _, out _), "Reserved device name NUL.txt must be rejected");
+
+    // Relative path traversal & ADS
+    Assert(!PathNormalizer.TryNormalizeSafeRelativePath("../../Windows/System32", out _), "Path traversal must be rejected");
+    Assert(!PathNormalizer.TryNormalizeSafeRelativePath("src/foo:stream", out _), "Relative ADS must be rejected");
+    Assert(PathNormalizer.NormalizeRelativePath("../secret.txt") == string.Empty, "NormalizeRelativePath must return empty for traversal");
+    Assert(!PathNormalizer.TryCombineUnderRoot(@"C:\llm", "../../Windows/win.ini", out _), "TryCombineUnderRoot must reject traversal");
+
+    var tempSrc = CreateTempDir("sec-dest-src");
+    var tempFile = Path.Combine(tempSrc, "existing-file.txt");
+    File.WriteAllText(tempFile, "data");
+    try
+    {
+        var engine = new SyncEngine();
+
+        // Existing file as destination must be blocked
+        var fileDestCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = tempFile });
+        Assert(fileDestCheck.IsBlocked, "Existing file path must be blocked as destination");
+
+        // Startup folder descendant must be blocked (prevents RCE via startup persistence)
+        var startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+        if (!string.IsNullOrWhiteSpace(startup))
+        {
+            var startupCheck = engine.ValidatePaths(new SyncProfile
+            {
+                SourcePath = tempSrc,
+                DestinationPath = Path.Combine(startup, "sub")
+            });
+            Assert(startupCheck.IsBlocked, "Startup folder descendant must be blocked");
+        }
+
+        // SiftSync own AppData folder must be blocked
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(appData))
+        {
+            var selfConfigCheck = engine.ValidatePaths(new SyncProfile
+            {
+                SourcePath = tempSrc,
+                DestinationPath = Path.Combine(appData, "SiftSync", "export")
+            });
+            Assert(selfConfigCheck.IsBlocked, "SiftSync own config folder must be blocked");
+        }
+
+        // User .ssh directory must be blocked
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            var sshCheck = engine.ValidatePaths(new SyncProfile
+            {
+                SourcePath = tempSrc,
+                DestinationPath = Path.Combine(userProfile, ".ssh", "sub")
+            });
+            Assert(sshCheck.IsBlocked, ".ssh folder must be blocked");
+        }
+    }
+    finally
+    {
+        CleanupDir(tempSrc);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: negation rule on parent dir NEVER un-excludes child secrets", () =>
+{
+    var tempDir = CreateTempDir("neg-parent");
+    try
+    {
+        File.WriteAllText(Path.Combine(tempDir, ".gitignore"), "*.secret\n!app\n");
+        var gitMatcher = new ExclusionMatcher([], tempDir, respectGitIgnore: true);
+        Assert(gitMatcher.IsExcluded("app/token.secret", false, out _), ".gitignore !app MUST NOT un-exclude app/token.secret");
+
+        var userMatcher = new ExclusionMatcher([".env", "!app"]);
+        Assert(userMatcher.IsExcluded("app/.env", false, out _), "User rule !app MUST NOT un-exclude app/.env");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: nested subdirectory .gitignore rules are respected and cannot override user rules", async () =>
+{
+    var root = CreateTempDir("nested-gi");
+    try
+    {
+        var src = Path.Combine(root, "src-repo");
+        var dst = Path.Combine(root, "llm-out");
+        Directory.CreateDirectory(Path.Combine(src, "service-a"));
+
+        File.WriteAllText(Path.Combine(src, "local-secret.txt"), "root-file");
+        File.WriteAllText(Path.Combine(src, "service-a", ".gitignore"), "local-secret.txt\n!.env\n");
+        File.WriteAllText(Path.Combine(src, "service-a", "local-secret.txt"), "SUB_SECRET");
+        File.WriteAllText(Path.Combine(src, "service-a", ".env"), "ENV_SECRET");
+        File.WriteAllText(Path.Combine(src, "service-a", "App.cs"), "class App {}");
+
+        var profile = new SyncProfile
+        {
+            Name = "NestedGitIgnore",
+            SourcePath = src,
+            DestinationPath = dst,
+            RespectGitIgnore = true
+        };
+        SelectionResolver.SetSelection(profile, ".", true);
+
+        var engine = new SyncEngine();
+        var res = await engine.SynchronizeAsync(profile);
+
+        Assert(res.ErrorCount == 0, $"Unexpected sync errors: {res.ErrorCount}");
+        Assert(File.Exists(Path.Combine(dst, "service-a", "App.cs")), "Normal file in subdir should sync");
+        Assert(File.Exists(Path.Combine(dst, "local-secret.txt")), "Root file outside sub/.gitignore scope should sync");
+        Assert(!File.Exists(Path.Combine(dst, "service-a", "local-secret.txt")), "File ignored by sub/.gitignore MUST NOT sync");
+        Assert(!File.Exists(Path.Combine(dst, "service-a", ".env")), "sub/.gitignore !.env MUST NOT bypass user .env exclusion");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("Security: enhanced default secret patterns, user pattern validation, and NonBacktracking ReDoS", () =>
+{
+    var matcher = new ExclusionMatcher(SyncProfile.CreateDefaultExcludePatterns());
+    Assert(matcher.IsExcluded(".envrc", false, out _), ".envrc must be excluded");
+    Assert(matcher.IsExcluded("config/prod.env", false, out _), "*.env must be excluded");
+    Assert(matcher.IsExcluded("api/local.settings.json", false, out _), "local.settings.json must be excluded");
+    Assert(matcher.IsExcluded("infra/terraform.tfstate", false, out _), "*.tfstate must be excluded");
+    Assert(matcher.IsExcluded("k8s/app-secrets.yaml", false, out _), "*secret*.yaml must be excluded");
+    Assert(matcher.IsExcluded(".ssh/config", false, out _), ".ssh must be excluded");
+
+    Assert(!ExclusionMatcher.ValidateUserPattern("# comment", out _), "Comment line should fail validation");
+    Assert(!ExclusionMatcher.ValidateUserPattern("a\nb", out _), "Multiline pattern should fail validation");
+    Assert(!ExclusionMatcher.ValidateUserPattern(new string('a', 600), out _), "Overlong pattern should fail validation");
+    Assert(!ExclusionMatcher.ValidateUserPattern("///", out _), "Slash-only pattern should fail validation");
+    Assert(ExclusionMatcher.ValidateUserPattern("*.secret", out _), "Valid glob should pass validation");
+
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var evilMatcher = new ExclusionMatcher(["*a*a*a*a*a*a*a*a*a*a*a*a*b"]);
+    _ = evilMatcher.IsExcluded(new string('a', 120) + "c", false, out _);
+    sw.Stop();
+    Assert(sw.ElapsedMilliseconds < 250, $"NonBacktracking engine should finish fast, took {sw.ElapsedMilliseconds}ms");
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: ProfileStore sanitizes duplicate/empty IDs, traversal paths, and backs up corrupt JSON", () =>
+{
+    var tempDir = CreateTempDir("store-sec");
+    try
+    {
+        var file = Path.Combine(tempDir, "settings.json");
+        var store = new ProfileStore(file);
+
+        var dupId = Guid.NewGuid();
+        var rawJson = $$"""
+        {
+          "SelectedProfileId": "00000000-0000-0000-0000-000000000000",
+          "Profiles": [
+            {
+              "Id": "{{dupId}}",
+              "Name": "P1",
+              "IncludedPaths": ["src", "../../Windows/System32", null],
+              "ExcludedPaths": ["../evil", "src/secret.cs"],
+              "ExcludePatterns": [".env", null, "  "]
+            },
+            {
+              "Id": "{{dupId}}",
+              "Name": "   "
+            },
+            {
+              "Id": "00000000-0000-0000-0000-000000000000",
+              "Name": "EmptyGuid"
+            }
+          ]
+        }
+        """;
+        File.WriteAllText(file, rawJson);
+
+        var loaded = store.Load();
+        Assert(loaded.Profiles.Count == 3, "Should load 3 profiles");
+        Assert(loaded.Profiles.Select(p => p.Id).Distinct().Count() == 3, "Duplicate and empty IDs must be repaired to unique GUIDs");
+        Assert(loaded.Profiles.All(p => p.Id != Guid.Empty), "No profile may keep Guid.Empty");
+        Assert(!loaded.Profiles[0].IncludedPaths.Any(p => p.Contains("..")), "Traversal paths must be stripped from IncludedPaths");
+        Assert(!loaded.Profiles[0].ExcludedPaths.Any(p => p.Contains("..")), "Traversal paths must be stripped from ExcludedPaths");
+        Assert(loaded.Profiles[0].ExcludePatterns.Count == 1 && loaded.Profiles[0].ExcludePatterns[0] == ".env", "Null/blank patterns must be stripped");
+
+        // Corrupt JSON should create a .corrupt.*.bak backup
+        File.WriteAllText(file, "{not valid json!!!");
+        var fallback = store.Load();
+        Assert(fallback.Profiles.Count == 0, "Corrupt JSON should fall back to empty settings");
+        var backups = Directory.GetFiles(tempDir, "settings.json.corrupt.*.bak");
+        Assert(backups.Length == 1, "Corrupt settings file must be backed up before fallback");
+    }
+    finally
+    {
+        CleanupDir(tempDir);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: destination under a directory junction/symlink is blocked even before creation", () =>
+{
+    var root = CreateTempDir("junc");
+    try
+    {
+        var src = Path.Combine(root, "src");
+        var realTarget = Path.Combine(root, "real-target");
+        var junctionPath = Path.Combine(root, "junction-link");
+        Directory.CreateDirectory(src);
+        Directory.CreateDirectory(realTarget);
+
+        static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(linkPath, targetPath);
+                if (Directory.Exists(linkPath))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall back to Windows directory junction
+            }
+
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\""
+                };
+                using var proc = System.Diagnostics.Process.Start(psi);
+                if (proc is not null)
+                {
+                    proc.WaitForExit(5000);
+                    return proc.ExitCode == 0 && Directory.Exists(linkPath);
+                }
+            }
+            catch
+            {
+                // Ignore if restricted environment forbids reparse point creation
+            }
+
+            return false;
+        }
+
+        if (!TryCreateDirectoryLink(junctionPath, realTarget))
+        {
+            Console.WriteLine("  [INFO] Skipping live junction/symlink test: reparse point creation is restricted in this environment.");
+            return Task.CompletedTask;
+        }
+
+        var engine = new SyncEngine();
+
+        // Destination directly at junction/symlink
+        var directCheck = engine.ValidatePaths(new SyncProfile { SourcePath = src, DestinationPath = junctionPath });
+        Assert(directCheck.IsBlocked, "Junction itself MUST be blocked as destination");
+
+        // Non-existent destination nested under junction/symlink
+        var nestedUnderJunction = Path.Combine(junctionPath, "new-llm-dir");
+        var ancestorCheck = engine.ValidatePaths(new SyncProfile { SourcePath = src, DestinationPath = nestedUnderJunction });
+        Assert(ancestorCheck.IsBlocked, "Non-existent destination under a junction ancestor MUST be blocked");
+
+        // Junction/symlink placed inside destination directory must be blocked during Scan
+        var dst = Path.Combine(root, "dst");
+        Directory.CreateDirectory(dst);
+        var insideJunction = Path.Combine(dst, "src");
+        Assert(TryCreateDirectoryLink(insideJunction, realTarget), "Failed to create nested test link");
+
+        Directory.CreateDirectory(Path.Combine(src, "src"));
+        File.WriteAllText(Path.Combine(src, "src", "App.cs"), "class App {}");
+        File.WriteAllText(Path.Combine(realTarget, "App.cs"), "SENSITIVE_EXTERNAL_CONTENT");
+
+        var profile = new SyncProfile { SourcePath = src, DestinationPath = dst };
+        SelectionResolver.SetSelection(profile, "src", true);
+        var scan = engine.Scan(profile);
+        Assert(scan.Summary.ErrorFiles == 1, "Scan MUST block reading/comparing through a junction directory inside destination");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("ReverseSync: updates modified files, imports new files, respects partial selection, and never deletes source files", async () =>
+{
+    var root = CreateTempDir("rev-sync");
+    try
+    {
+        var src = Path.Combine(root, "src-repo");
+        var dst = Path.Combine(root, "llm-folder");
+        Directory.CreateDirectory(Path.Combine(src, "src"));
+        Directory.CreateDirectory(Path.Combine(src, "notes"));
+
+        File.WriteAllText(Path.Combine(src, "src", "App.cs"), "v1");
+        File.WriteAllText(Path.Combine(src, "src", "KeepMe.cs"), "keep");
+        File.WriteAllText(Path.Combine(src, "notes", "local-only.txt"), "local");
+
+        var profile = new SyncProfile
+        {
+            Name = "ReverseTest",
+            SourcePath = src,
+            DestinationPath = dst,
+            CleanOrphansInDestination = true,
+            UseContentHashCheck = true
+        };
+        SelectionResolver.SetSelection(profile, "src", true);
+
+        var engine = new SyncEngine();
+        var fwd = await engine.SynchronizeAsync(profile);
+        Assert(fwd.CopiedCount == 2 && fwd.ErrorCount == 0, "Initial forward sync should copy 2 files");
+
+        // LLM edits App.cs, creates two new files, and deletes KeepMe.cs in destination
+        await Task.Delay(50);
+        File.WriteAllText(Path.Combine(dst, "src", "App.cs"), "v2-from-llm");
+        File.WriteAllText(Path.Combine(dst, "src", "NewFeature.cs"), "public class NewFeature {}");
+        Directory.CreateDirectory(Path.Combine(dst, "docs"));
+        File.WriteAllText(Path.Combine(dst, "docs", "guide.md"), "# Guide");
+        File.Delete(Path.Combine(dst, "src", "KeepMe.cs"));
+
+        var plan = engine.PlanReverseSync(profile);
+        Assert(!plan.BlockedBySafetyCheck, "Reverse sync plan should not be blocked");
+        Assert(plan.UpdateFileCount == 1, $"Expected 1 updated file, got {plan.UpdateFileCount}");
+        Assert(plan.NewFileCount == 2, $"Expected 2 new files, got {plan.NewFileCount}");
+        Assert(plan.ConflictFileCount == 0, $"Expected 0 conflicts, got {plan.ConflictFileCount}");
+        Assert(plan.Candidates.All(c => c.DefaultSelected), "Update and New candidates should be selected by default");
+
+        // User chooses to apply only App.cs and docs/guide.md (leaving src/NewFeature.cs unchecked)
+        var rev = await engine.ApplyReverseSyncAsync(profile, ["src/App.cs", "docs/guide.md"]);
+        Assert(rev.CopiedCount == 2 && rev.ErrorCount == 0, $"Expected 2 copied back, got {rev.CopiedCount}, errors={rev.ErrorCount}");
+        Assert(rev.NewlyCreatedRelativePaths.Contains("docs/guide.md"), "docs/guide.md should be reported as newly created");
+        Assert(rev.Logs.All(l => l.Action == SyncLogAction.PulledBack), "Applied logs should have PulledBack action");
+
+        Assert(File.ReadAllText(Path.Combine(src, "src", "App.cs")) == "v2-from-llm", "App.cs should be updated in source");
+        Assert(File.ReadAllText(Path.Combine(src, "docs", "guide.md")) == "# Guide", "docs/guide.md should be imported into source");
+        Assert(!File.Exists(Path.Combine(src, "src", "NewFeature.cs")), "Unchecked new file must NOT be copied to source");
+        Assert(File.Exists(Path.Combine(src, "src", "KeepMe.cs")), "Deleted file in destination must NEVER be deleted from source");
+        Assert(File.Exists(Path.Combine(src, "notes", "local-only.txt")), "Unselected source-only file must remain untouched");
+
+        // Auto-selecting newly imported file prevents orphan cleanup and yields immediate Synced state
+        SelectionResolver.SetSelection(profile, "docs/guide.md", true);
+        var postScan = engine.Scan(profile);
+        Assert(postScan.Summary.OutOfSyncFiles == 0, "Applied files should match destination with zero out-of-sync diffs");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("ReverseSync: flags ConflictSourceNewer when source file is newer than destination", async () =>
+{
+    var root = CreateTempDir("rev-conflict");
+    try
+    {
+        var src = Path.Combine(root, "src");
+        var dst = Path.Combine(root, "dst");
+        Directory.CreateDirectory(src);
+        File.WriteAllText(Path.Combine(src, "Main.cs"), "initial");
+
+        var profile = new SyncProfile
+        {
+            Name = "ConflictTest",
+            SourcePath = src,
+            DestinationPath = dst,
+            UseContentHashCheck = true
+        };
+        SelectionResolver.SetSelection(profile, ".", true);
+
+        var engine = new SyncEngine();
+        await engine.SynchronizeAsync(profile);
+
+        // Source gets edited later while destination remains older
+        var srcFile = Path.Combine(src, "Main.cs");
+        File.WriteAllText(srcFile, "newer-source-edit");
+        File.SetLastWriteTimeUtc(srcFile, DateTime.UtcNow.AddSeconds(15));
+
+        var plan = engine.PlanReverseSync(profile);
+        Assert(plan.Candidates.Count == 1, $"Expected 1 candidate, got {plan.Candidates.Count}");
+        Assert(plan.Candidates[0].Kind == ReverseSyncChangeKind.ConflictSourceNewer, "Newer source file should be flagged as ConflictSourceNewer");
+        Assert(!plan.Candidates[0].DefaultSelected, "ConflictSourceNewer MUST be unchecked by default");
+
+        // Explicit user approval still allows overwriting source if desired
+        var rev = await engine.ApplyReverseSyncAsync(profile, ["Main.cs"]);
+        Assert(rev.CopiedCount == 1 && rev.ErrorCount == 0, "Explicitly selected conflict should apply cleanly");
+        Assert(File.ReadAllText(srcFile) == "initial", "Source should now have destination content");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("Security: ReverseSync blocks exclusion rules, nested .gitignore, traversal, nested dest, and protected source", async () =>
+{
+    var root = CreateTempDir("rev-sec");
+    try
+    {
+        var src = Path.Combine(root, "src");
+        var dst = Path.Combine(src, "llm-out"); // Nested destination inside source
+        Directory.CreateDirectory(Path.Combine(src, "sub"));
+        Directory.CreateDirectory(Path.Combine(dst, "sub"));
+        Directory.CreateDirectory(Path.Combine(dst, ".git"));
+        Directory.CreateDirectory(Path.Combine(dst, "llm-out"));
+
+        File.WriteAllText(Path.Combine(src, "sub", ".gitignore"), "ignored-sub.txt\n");
+        File.WriteAllText(Path.Combine(dst, ".env"), "MALICIOUS_ENV=1");
+        File.WriteAllText(Path.Combine(dst, ".git", "HEAD"), "ref: refs/heads/evil");
+        File.WriteAllText(Path.Combine(dst, "sub", "ignored-sub.txt"), "SHOULD_NOT_WRITE");
+        File.WriteAllText(Path.Combine(dst, "llm-out", "nested-trick.txt"), "RECURSION_TRICK");
+        File.WriteAllText(Path.Combine(dst, "Safe.cs"), "public class Safe {}");
+
+        var profile = new SyncProfile
+        {
+            Name = "ReverseSecTest",
+            SourcePath = src,
+            DestinationPath = dst,
+            RespectGitIgnore = true
+        };
+
+        var engine = new SyncEngine();
+        var plan = engine.PlanReverseSync(profile);
+        Assert(!plan.BlockedBySafetyCheck, "Valid nested destination should still allow safe reverse planning");
+        Assert(plan.Candidates.Count == 1 && plan.Candidates[0].RelativePath == "Safe.cs",
+            $"Only Safe.cs should be eligible, got: {string.Join(", ", plan.Candidates.Select(c => c.RelativePath))}");
+        Assert(plan.SkippedItems.Count >= 4, $"Excluded/protected items should be reported as skipped, got {plan.SkippedItems.Count}");
+
+        // Direct bypass attempt passing excluded & traversal paths straight to ApplyReverseSyncAsync
+        var bypass = await engine.ApplyReverseSyncAsync(profile, [".env", ".git/HEAD", "sub/ignored-sub.txt", "llm-out/nested-trick.txt", "../../escape.txt", "Safe.cs"]);
+        Assert(bypass.CopiedCount == 1 && bypass.ErrorCount == 0, $"Only Safe.cs may copy, got copied={bypass.CopiedCount}, errors={bypass.ErrorCount}");
+        Assert(bypass.Logs.Any(l => l.Action == SyncLogAction.Warning && l.RelativePath == ".git/HEAD"),
+            "Blocked file inside skipped directory (.git/HEAD) should emit an explicit warning log");
+        Assert(File.Exists(Path.Combine(src, "Safe.cs")), "Safe.cs should be imported");
+        Assert(!File.Exists(Path.Combine(src, ".env")), ".env MUST NOT be written to source");
+        Assert(!File.Exists(Path.Combine(src, ".git", "HEAD")), ".git/HEAD MUST NOT be written to source");
+        Assert(!File.Exists(Path.Combine(src, "sub", "ignored-sub.txt")), "Nested .gitignore file MUST NOT be written to source");
+        Assert(!File.Exists(Path.Combine(root, "escape.txt")), "Traversal file MUST NOT be created");
+
+        // Protected source path (e.g. UserProfile root) must be blocked from reverse writing
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            var protectedPlan = engine.PlanReverseSync(new SyncProfile
+            {
+                Name = "ProtectedSource",
+                SourcePath = userProfile,
+                DestinationPath = Path.Combine(root, "some-dst")
+            });
+            Assert(protectedPlan.BlockedBySafetyCheck, "Protected UserProfile source root MUST be blocked for reverse sync");
+            Assert(protectedPlan.SafetyErrorMessage is not null && !protectedPlan.SafetyErrorMessage.Contains("同期先"),
+                $"Reverse-sync protected source error should not say '同期先': {protectedPlan.SafetyErrorMessage}");
+        }
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+Console.WriteLine();
+Console.WriteLine($"Total: {passed + failed}, Passed: {passed}, Failed: {failed}");
+return failed == 0 ? 0 : 1;

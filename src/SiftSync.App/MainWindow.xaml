@@ -1,0 +1,927 @@
+<Window x:Class="SiftSync.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:SiftSync.App.ViewModels"
+        Title="SiftSync - フォルダ選択同期マネージャー"
+        Width="1220"
+        Height="780"
+        MinWidth="960"
+        MinHeight="600"
+        WindowStartupLocation="CenterScreen"
+        Style="{StaticResource Win98WindowStyle}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- ==================== MAIN CONTENT AREA ==================== -->
+        <Grid Grid.Row="0" Margin="6,6,6,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="236" MinWidth="180" MaxWidth="360" />
+                <ColumnDefinition Width="6" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- ==================== LEFT SIDEBAR ==================== -->
+            <Grid Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <!-- Win98 Classic Title Banner -->
+                <Border Grid.Row="0"
+                        BorderBrush="{StaticResource Win98HighlightBrush}"
+                        BorderThickness="0,0,1,1"
+                        Margin="0,0,0,8">
+                    <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                            BorderThickness="1,1,0,0"
+                            Background="{StaticResource Win98TitleBarBrush}"
+                            Padding="8,5">
+                        <StackPanel>
+                            <TextBlock Text="SiftSync"
+                                       FontSize="14"
+                                       FontWeight="Bold"
+                                       Foreground="{StaticResource Win98TitleBarTextBrush}" />
+                            <TextBlock Text="フォルダ選択同期"
+                                       FontSize="12"
+                                       Foreground="{StaticResource Win98TitleBarSubTextBrush}"
+                                       Margin="0,1,0,0" />
+                        </StackPanel>
+                    </Border>
+                </Border>
+
+                <!-- Add Profile CTA -->
+                <Button Grid.Row="1"
+                        Content="新規プロファイル..."
+                        Style="{StaticResource Win98Button}"
+                        Command="{Binding AddProfileCommand}"
+                        Margin="0,0,0,8" />
+
+                <!-- Profile List (Sunken White ListBox) -->
+                <DockPanel Grid.Row="2">
+                    <TextBlock DockPanel.Dock="Top"
+                               Text="登録プロファイル:"
+                               Margin="1,0,0,4" />
+                    <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                            BorderThickness="0,0,1,1">
+                        <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                BorderThickness="1,1,0,0">
+                            <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                    BorderThickness="0,0,1,1">
+                                <Border BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                                        BorderThickness="1,1,0,0"
+                                        Background="{StaticResource Win98WindowBrush}">
+                                    <ListBox ItemsSource="{Binding Profiles}"
+                                             SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
+                                             Background="Transparent"
+                                             BorderThickness="0"
+                                             Padding="1"
+                                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                             ItemContainerStyle="{StaticResource Win98ProfileListItemStyle}">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate DataType="{x:Type vm:ProfileItemViewModel}">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="*" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <Border Grid.Column="0"
+                                                            Width="9"
+                                                            Height="9"
+                                                            Margin="0,2,7,0"
+                                                            VerticalAlignment="Top"
+                                                            BorderBrush="{StaticResource Win98BlackBrush}"
+                                                            BorderThickness="1"
+                                                            Background="{Binding Health, Converter={StaticResource HealthToBrush}}" />
+                                                    <StackPanel Grid.Column="1">
+                                                        <TextBlock Text="{Binding Name}"
+                                                                   FontWeight="Bold"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding StatusSubtitle}"
+                                                                   FontSize="12"
+                                                                   Margin="0,1,0,0">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="Foreground" Value="{StaticResource Win98MutedTextBrush}" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                                                            <Setter Property="Foreground" Value="#DFDFDF" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Border>
+                            </Border>
+                        </Border>
+                    </Border>
+                </DockPanel>
+
+                <!-- Global Controls -->
+                <StackPanel Grid.Row="3" Margin="0,8,0,0">
+                    <!-- Etched Horizontal Separator -->
+                    <Border Height="2"
+                            BorderBrush="{StaticResource Win98ShadowBrush}"
+                            BorderThickness="0,1,0,0"
+                            Background="{StaticResource Win98HighlightBrush}"
+                            Margin="0,0,0,8" />
+                    <Button Content="{Binding GlobalPauseButtonText}"
+                            Style="{StaticResource Win98Button}"
+                            Command="{Binding ToggleGlobalPauseCommand}"
+                            Margin="0,0,0,5" />
+                    <Button Content="全プロファイルを今すぐ同期"
+                            Style="{StaticResource Win98Button}"
+                            Command="{Binding SyncAllProfilesCommand}"
+                            Margin="0,0,0,8" />
+                    <CheckBox Content="閉じる時にタスクトレイ常駐"
+                              IsChecked="{Binding MinimizeToTrayOnClose, Mode=TwoWay}" />
+                </StackPanel>
+            </Grid>
+
+            <!-- Classic Splitter -->
+            <GridSplitter Grid.Column="1"
+                          Width="6"
+                          HorizontalAlignment="Stretch"
+                          VerticalAlignment="Stretch"
+                          Background="{StaticResource Win98FaceBrush}"
+                          ShowsPreview="True" />
+
+            <!-- ==================== RIGHT WORKSPACE ==================== -->
+            <Grid Grid.Column="2">
+                <!-- EMPTY STATE (No Profiles) -->
+                <Grid Visibility="{Binding HasNoProfiles, Converter={StaticResource BoolToVis}}">
+                    <Border MaxWidth="480"
+                            VerticalAlignment="Center"
+                            HorizontalAlignment="Center"
+                            Background="{StaticResource Win98FaceBrush}"
+                            BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                            BorderThickness="0,0,1,1">
+                        <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                                BorderThickness="1,1,0,0">
+                            <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                    BorderThickness="0,0,1,1">
+                                <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                        BorderThickness="1,1,0,0">
+                                    <StackPanel>
+                                        <Border Background="{StaticResource Win98TitleBarBrush}"
+                                                BorderBrush="{StaticResource Win98ShadowBrush}"
+                                                BorderThickness="0,0,0,1"
+                                                Padding="8,5">
+                                            <TextBlock Text="SiftSync へようこそ"
+                                                       FontWeight="Bold"
+                                                       Foreground="{StaticResource Win98TitleBarTextBrush}" />
+                                        </Border>
+                                        <StackPanel Margin="16,14">
+                                            <TextBlock Text="選択したファイル・フォルダだけを安全に同期し、同期状況をリアルタイムに可視化します。"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,0,0,12" />
+
+                                            <GroupBox Header="使い方の手順"
+                                                      Style="{StaticResource Win98GroupBox}"
+                                                      Margin="0,0,0,14">
+                                                <StackPanel>
+                                                    <TextBlock Text="1. 同期元フォルダと同期先フォルダを登録します。" Margin="0,0,0,4" />
+                                                    <TextBlock Text="2. ツリー表示から同期したいファイル・フォルダをチェックします。" Margin="0,0,0,4" />
+                                                    <TextBlock Text="3. .env や node_modules を自動除外しつつリアルタイム同期します。" />
+                                                </StackPanel>
+                                            </GroupBox>
+
+                                            <Button Content="最初のプロファイルを作成..."
+                                                    Style="{StaticResource Win98DefaultButton}"
+                                                    Command="{Binding AddProfileCommand}"
+                                                    HorizontalAlignment="Right"
+                                                    Padding="14,5" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </Border>
+                        </Border>
+                    </Border>
+                </Grid>
+
+                <!-- ACTIVE PROFILE WORKSPACE -->
+                <Grid Visibility="{Binding HasSelectedProfile, Converter={StaticResource BoolToVis}}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Row 0: Profile Name, Status & Action Buttons -->
+                    <Grid Grid.Row="0" Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <Grid Grid.Column="0" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,8,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SelectedProfile.Name}"
+                                       ToolTip="{Binding SelectedProfile.Name}"
+                                       FontSize="15"
+                                       FontWeight="Bold"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis" />
+                            <Border Grid.Column="1"
+                                    BorderBrush="{StaticResource Win98HighlightBrush}"
+                                    BorderThickness="0,0,1,1"
+                                    Margin="10,0,0,0"
+                                    VerticalAlignment="Center">
+                                <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                        BorderThickness="1,1,0,0"
+                                        Background="{StaticResource Win98FaceLightBrush}"
+                                        Padding="6,2">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Border Width="8"
+                                                Height="8"
+                                                Margin="0,0,5,0"
+                                                BorderBrush="{StaticResource Win98BlackBrush}"
+                                                BorderThickness="1"
+                                                Background="{Binding SelectedProfile.Health, Converter={StaticResource HealthToBrush}}" />
+                                        <TextBlock Text="{Binding ActiveWatchStateLabel}"
+                                                   FontSize="12" />
+                                    </StackPanel>
+                                </Border>
+                            </Border>
+                        </Grid>
+
+                        <!-- Action Buttons -->
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="今すぐ同期"
+                                    Style="{StaticResource Win98DefaultButton}"
+                                    Command="{Binding SyncNowCommand}"
+                                    ToolTip="選択中のファイルを同期元から同期先へ反映します"
+                                    Margin="0,0,5,0" />
+                            <Button Content="同期元へ反映..."
+                                    Style="{StaticResource Win98Button}"
+                                    Command="{Binding ReverseSyncCommand}"
+                                    ToolTip="同期先フォルダの変更や新規ファイルをプレビュー確認のうえ同期元へ反映します"
+                                    Margin="0,0,5,0" />
+                            <Button Content="再スキャン"
+                                    Style="{StaticResource Win98Button}"
+                                    Command="{Binding RefreshCommand}"
+                                    Margin="0,0,5,0" />
+                            <Button Content="設定..."
+                                    Style="{StaticResource Win98Button}"
+                                    Command="{Binding EditProfileCommand}"
+                                    Margin="0,0,5,0" />
+                            <Button Content="削除"
+                                    Style="{StaticResource Win98DangerButton}"
+                                    Command="{Binding DeleteProfileCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Row 1: Full-Width Folder Paths (2 dedicated rows so destination path has maximum width) -->
+                    <GroupBox Grid.Row="1"
+                              Header="同期フォルダ"
+                              Style="{StaticResource Win98GroupBox}"
+                              Margin="0,0,0,6">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="5" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Source Path Row -->
+                            <TextBlock Grid.Row="0" Grid.Column="0"
+                                       Text="同期元:"
+                                       MinWidth="52"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,6,0" />
+                            <TextBox Grid.Row="0" Grid.Column="1"
+                                     Style="{StaticResource Win98ReadOnlyPathBox}"
+                                     Text="{Binding SelectedProfile.SourcePath, Mode=OneWay}"
+                                     ToolTip="{Binding SelectedProfile.SourcePath}"
+                                     Margin="0,0,6,0" />
+                            <Button Grid.Row="0" Grid.Column="2"
+                                    Content="開く"
+                                    Style="{StaticResource Win98SmallButton}"
+                                    Command="{Binding OpenSourceFolderCommand}"
+                                    MinWidth="52"
+                                    ToolTip="エクスプローラーで同期元フォルダを開く" />
+
+                            <!-- Destination Path Row -->
+                            <TextBlock Grid.Row="2" Grid.Column="0"
+                                       Text="同期先:"
+                                       FontWeight="Bold"
+                                       MinWidth="52"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,6,0" />
+                            <TextBox Grid.Row="2" Grid.Column="1"
+                                     Style="{StaticResource Win98ReadOnlyPathBox}"
+                                     FontWeight="Bold"
+                                     Foreground="{StaticResource Win98SelectionBrush}"
+                                     Text="{Binding SelectedProfile.DestinationPath, Mode=OneWay}"
+                                     ToolTip="{Binding SelectedProfile.DestinationPath}"
+                                     Margin="0,0,6,0" />
+                            <Button Grid.Row="2" Grid.Column="2"
+                                    Content="開く"
+                                    Style="{StaticResource Win98SmallButton}"
+                                    Command="{Binding OpenDestinationFolderCommand}"
+                                    MinWidth="52"
+                                    ToolTip="エクスプローラーで同期先フォルダを開く" />
+                        </Grid>
+                    </GroupBox>
+
+                    <!-- Row 2: Safety Warning Banner -->
+                    <Border Grid.Row="2"
+                            Background="{StaticResource Win98InfoBgBrush}"
+                            BorderBrush="#804000"
+                            BorderThickness="1"
+                            Padding="8,5"
+                            Margin="0,0,0,6"
+                            Visibility="{Binding HasActiveSafetyWarning, Converter={StaticResource BoolToVis}}">
+                        <TextBlock Text="{Binding ActiveSafetyWarningText}"
+                                   Foreground="{StaticResource Win98TextBrush}"
+                                   TextWrapping="Wrap" />
+                    </Border>
+
+                    <!-- Row 3: Compact Classic Summary Strip -->
+                    <UniformGrid Grid.Row="3" Columns="4" Margin="0,0,0,6">
+                        <Border BorderBrush="{StaticResource Win98HighlightBrush}" BorderThickness="0,0,1,1" Margin="0,0,4,0">
+                            <Border BorderBrush="{StaticResource Win98ShadowBrush}" BorderThickness="1,1,0,0" Padding="8,5">
+                                <StackPanel>
+                                    <TextBlock Text="選択中ファイル" FontSize="12" Foreground="{StaticResource Win98MutedTextBrush}" />
+                                    <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                        <TextBlock Text="{Binding ActiveSummary.SelectedFiles}" FontSize="16" FontWeight="Bold" />
+                                        <TextBlock Text=" 件" VerticalAlignment="Bottom" Margin="2,0,6,1" />
+                                        <TextBlock Text="{Binding ActiveSelectedSizeDisplay, StringFormat='({0})'}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource Win98MutedTextBrush}"
+                                                   VerticalAlignment="Bottom"
+                                                   Margin="0,0,0,1" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Border>
+
+                        <Border BorderBrush="{StaticResource Win98HighlightBrush}" BorderThickness="0,0,1,1" Margin="0,0,4,0">
+                            <Border BorderBrush="{StaticResource Win98ShadowBrush}" BorderThickness="1,1,0,0" Padding="8,5">
+                                <StackPanel>
+                                    <TextBlock Text="同期済み" FontSize="12" Foreground="{StaticResource Win98MutedTextBrush}" />
+                                    <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                        <TextBlock Text="{Binding ActiveSummary.SyncedFiles}" FontSize="16" FontWeight="Bold" Foreground="#006400" />
+                                        <TextBlock Text=" 件" VerticalAlignment="Bottom" Margin="2,0,6,1" />
+                                        <TextBlock Text="{Binding ActiveSummary.TotalSourceFiles, StringFormat='全ソース: {0}件'}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource Win98MutedTextBrush}"
+                                                   VerticalAlignment="Bottom"
+                                                   Margin="0,0,0,1" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Border>
+
+                        <Border BorderBrush="{StaticResource Win98HighlightBrush}" BorderThickness="0,0,1,1" Margin="0,0,4,0">
+                            <Border BorderBrush="{StaticResource Win98ShadowBrush}" BorderThickness="1,1,0,0" Padding="8,5">
+                                <StackPanel>
+                                    <TextBlock Text="未同期 / 要更新" FontSize="12" Foreground="{StaticResource Win98MutedTextBrush}" />
+                                    <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                        <TextBlock Text="{Binding ActiveSummary.PendingCopyCount}" FontSize="16" FontWeight="Bold" Foreground="#804000" />
+                                        <TextBlock Text=" 件" VerticalAlignment="Bottom" Margin="2,0,6,1" />
+                                        <TextBlock Text="{Binding ActiveSummary.OrphanFilesInTarget, StringFormat='削除候補: {0}件'}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource Win98MutedTextBrush}"
+                                                   VerticalAlignment="Bottom"
+                                                   Margin="0,0,0,1" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Border>
+
+                        <Border BorderBrush="{StaticResource Win98HighlightBrush}" BorderThickness="0,0,1,1">
+                            <Border BorderBrush="{StaticResource Win98ShadowBrush}" BorderThickness="1,1,0,0" Padding="8,5">
+                                <StackPanel>
+                                    <TextBlock Text="最終同期" FontSize="12" Foreground="{StaticResource Win98MutedTextBrush}" />
+                                    <TextBlock Text="{Binding ActiveLastSyncedDisplay}"
+                                               FontSize="13"
+                                               FontWeight="Bold"
+                                               Margin="0,3,0,0"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding ActiveSummary.ExcludedFiles, StringFormat='除外保護中: {0} 件'}"
+                                               FontSize="12"
+                                               Foreground="{StaticResource Win98MutedTextBrush}"
+                                               Margin="0,1,0,0" />
+                                </StackPanel>
+                            </Border>
+                        </Border>
+                    </UniformGrid>
+
+                    <!-- Row 4: Main Classic Tabs -->
+                    <TabControl Grid.Row="4">
+                        <!-- TAB 1: FILE TREE & SYNC STATUS -->
+                        <TabItem Header="ファイル選択・同期状況">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Tree Toolbar (wraps cleanly when sidebar is widened) -->
+                                <WrapPanel Grid.Row="0" Margin="0,0,0,4" VerticalAlignment="Center">
+                                    <TextBox Width="204"
+                                             Margin="0,0,8,4"
+                                             Style="{StaticResource Win98TextBox}"
+                                             Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
+                                             ToolTip="ファイル名・パスで絞り込み"
+                                             Tag="ファイル・フォルダを検索..." />
+
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,10,4">
+                                        <RadioButton Content="すべて" GroupName="TreeFilter" Style="{StaticResource Win98ToolbarToggleRadio}" IsChecked="{Binding IsFilterAll}" />
+                                        <RadioButton Content="選択中のみ" GroupName="TreeFilter" Style="{StaticResource Win98ToolbarToggleRadio}" IsChecked="{Binding IsFilterSelected}" />
+                                        <RadioButton Content="未同期のみ" GroupName="TreeFilter" Style="{StaticResource Win98ToolbarToggleRadio}" IsChecked="{Binding IsFilterPending}" />
+                                    </StackPanel>
+
+                                    <CheckBox Content="除外項目を表示"
+                                              Margin="0,0,10,4"
+                                              VerticalAlignment="Center"
+                                              IsChecked="{Binding ShowExcludedItems, Mode=TwoWay}" />
+
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                        <Button Content="全選択" Style="{StaticResource Win98FlatButton}" Command="{Binding SelectAllCommand}" />
+                                        <Button Content="全解除" Style="{StaticResource Win98FlatButton}" Command="{Binding ClearSelectionCommand}" />
+                                        <Border Style="{StaticResource Win98ToolbarSeparator}" />
+                                        <Button Content="展開" Style="{StaticResource Win98FlatButton}" Command="{Binding ExpandAllCommand}" ToolTip="すべてのフォルダを展開" />
+                                        <Button Content="折畳" Style="{StaticResource Win98FlatButton}" Command="{Binding CollapseAllCommand}" ToolTip="すべてのフォルダを折りたたむ" />
+                                    </StackPanel>
+                                </WrapPanel>
+
+                                <!-- Interactive TreeView in Sunken White Box -->
+                                <Border Grid.Row="1"
+                                        BorderBrush="{StaticResource Win98HighlightBrush}"
+                                        BorderThickness="0,0,1,1">
+                                    <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                            BorderThickness="1,1,0,0">
+                                        <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                                BorderThickness="0,0,1,1">
+                                            <Border BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                                                    BorderThickness="1,1,0,0"
+                                                    Background="{StaticResource Win98WindowBrush}">
+                                                <TreeView ItemsSource="{Binding TreeNodes}"
+                                                          Background="Transparent"
+                                                          BorderThickness="0"
+                                                          Padding="3"
+                                                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                          ItemContainerStyle="{StaticResource Win98TreeViewItemStyle}">
+                                                    <TreeView.ItemTemplate>
+                                                        <HierarchicalDataTemplate DataType="{x:Type vm:FileNodeViewModel}" ItemsSource="{Binding Children}">
+                                                            <Grid ToolTip="{Binding TooltipText}" Margin="0,1">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="82" />
+                                                                    <ColumnDefinition Width="94" />
+                                                                </Grid.ColumnDefinitions>
+
+                                                                <CheckBox Grid.Column="0"
+                                                                          IsThreeState="True"
+                                                                          IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                                                          IsEnabled="{Binding IsSelectable}"
+                                                                          Margin="0,0,4,0" />
+
+                                                                <!-- Classic Win98 16x16 Folder / File / Excluded Icon -->
+                                                                <Grid Grid.Column="1"
+                                                                      Width="16"
+                                                                      Height="14"
+                                                                      Margin="0,0,5,0"
+                                                                      VerticalAlignment="Center">
+                                                                    <!-- Folder Icon (Yellow Win98 Closed / Open Folder) -->
+                                                                    <Grid Visibility="{Binding IsDirectory, Converter={StaticResource BoolToVis}}">
+                                                                        <Path Stroke="#806000"
+                                                                              StrokeThickness="1"
+                                                                              Fill="#FFCC33"
+                                                                              Data="M 1,3 L 1,12 L 14,12 L 14,4 L 7,4 L 6,2 L 2,2 Z"
+                                                                              Visibility="{Binding IsExpanded, Converter={StaticResource InvBoolToVis}}" />
+                                                                        <Grid Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVis}}">
+                                                                            <Path Stroke="#806000"
+                                                                                  StrokeThickness="1"
+                                                                                  Fill="#E5B222"
+                                                                                  Data="M 1,3 L 1,12 L 13,12 L 13,4 L 7,4 L 6,2 L 2,2 Z" />
+                                                                            <Path Stroke="#806000"
+                                                                                  StrokeThickness="1"
+                                                                                  Fill="#FFDD55"
+                                                                                  Data="M 1,12 L 3,6 L 15,6 L 13,12 Z" />
+                                                                        </Grid>
+                                                                    </Grid>
+                                                                    <!-- File Icon (White Page with Folded Corner) -->
+                                                                    <Grid Visibility="{Binding IsDirectory, Converter={StaticResource InvBoolToVis}}">
+                                                                        <Path Stroke="#404040"
+                                                                              StrokeThickness="1"
+                                                                              Fill="#FFFFFF"
+                                                                              Data="M 3,1 L 10,1 L 13,4 L 13,13 L 3,13 Z" />
+                                                                        <Path Stroke="#808080"
+                                                                              StrokeThickness="1"
+                                                                              Data="M 10,1 L 10,4 L 13,4" />
+                                                                    </Grid>
+                                                                    <!-- Red Slash Overlay if Excluded (applies to both folders and files) -->
+                                                                    <Path Stroke="#A00000"
+                                                                          StrokeThickness="1.5"
+                                                                          Data="M 3,12 L 13,2"
+                                                                          Visibility="{Binding IsExcludedByRule, Converter={StaticResource BoolToVis}}" />
+                                                                </Grid>
+
+                                                                <TextBlock Grid.Column="2"
+                                                                           Text="{Binding Name}"
+                                                                           VerticalAlignment="Center"
+                                                                           TextTrimming="CharacterEllipsis">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{StaticResource Win98TextBrush}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding IsExcludedByRule}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{StaticResource Win98DisabledTextBrush}" />
+                                                                                    <Setter Property="TextDecorations" Value="Strikethrough" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=TreeViewItem}}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{StaticResource Win98HighlightBrush}" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+
+                                                                <!-- Status Tag -->
+                                                                <Border Grid.Column="3"
+                                                                        BorderBrush="{StaticResource Win98ShadowBrush}"
+                                                                        BorderThickness="1"
+                                                                        Padding="5,0"
+                                                                        Margin="8,0"
+                                                                        VerticalAlignment="Center"
+                                                                        Background="{Binding Status, Converter={StaticResource StatusBadgeBg}}"
+                                                                        Visibility="{Binding HasStatusBadge, Converter={StaticResource BoolToVis}}">
+                                                                    <TextBlock Text="{Binding StatusLabel}"
+                                                                               FontSize="12"
+                                                                               Foreground="{Binding Status, Converter={StaticResource StatusBadgeFg}}" />
+                                                                </Border>
+
+                                                                <TextBlock Grid.Column="4"
+                                                                           Text="{Binding SizeDisplay}"
+                                                                           FontSize="12"
+                                                                           HorizontalAlignment="Right"
+                                                                           VerticalAlignment="Center">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{StaticResource Win98MutedTextBrush}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=TreeViewItem}}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="#DFDFDF" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+
+                                                                <TextBlock Grid.Column="5"
+                                                                           Text="{Binding LastModifiedDisplay}"
+                                                                           FontSize="12"
+                                                                           HorizontalAlignment="Right"
+                                                                           VerticalAlignment="Center"
+                                                                           Margin="8,0,4,0">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{StaticResource Win98MutedTextBrush}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=TreeViewItem}}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="#DFDFDF" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                            </Grid>
+                                                        </HierarchicalDataTemplate>
+                                                    </TreeView.ItemTemplate>
+                                                </TreeView>
+                                            </Border>
+                                        </Border>
+                                    </Border>
+                                </Border>
+                            </Grid>
+                        </TabItem>
+
+                        <!-- TAB 2: EXCLUSION RULES & PROFILE OPTIONS -->
+                        <TabItem Header="除外ルール設定">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Quick Profile Toggles -->
+                                <GroupBox Grid.Row="0"
+                                          Header="プロファイル同期オプション"
+                                          Style="{StaticResource Win98GroupBox}"
+                                          Margin="0,0,0,8">
+                                    <WrapPanel>
+                                        <CheckBox Content="リアルタイム自動同期"
+                                                  IsChecked="{Binding ActiveAutoSyncEnabled, Mode=TwoWay}"
+                                                  Margin="0,0,18,2" />
+                                        <CheckBox Content=".gitignore のルールを除外に適用"
+                                                  IsChecked="{Binding ActiveRespectGitIgnore, Mode=TwoWay}"
+                                                  Margin="0,0,18,2" />
+                                        <CheckBox Content="選択解除ファイルを同期先から自動削除"
+                                                  IsChecked="{Binding ActiveCleanOrphans, Mode=TwoWay}"
+                                                  Margin="0,0,0,2" />
+                                    </WrapPanel>
+                                </GroupBox>
+
+                                <!-- Add Exclusion Pattern -->
+                                <Grid Grid.Row="1" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox Grid.Column="0"
+                                             Style="{StaticResource Win98TextBox}"
+                                             Text="{Binding NewExcludePattern, UpdateSourceTrigger=PropertyChanged}"
+                                             ToolTip="例: .env*, *.key, secrets/, docs/private/**"
+                                             Tag="除外パターンを入力 (例: .env*, *.key, secrets/)"
+                                             Margin="0,0,6,0">
+                                        <TextBox.InputBindings>
+                                            <KeyBinding Key="Return" Command="{Binding AddExcludePatternCommand}" />
+                                        </TextBox.InputBindings>
+                                    </TextBox>
+                                    <Button Grid.Column="1"
+                                            Content="ルールを追加"
+                                            Style="{StaticResource Win98DefaultButton}"
+                                            Command="{Binding AddExcludePatternCommand}"
+                                            Margin="0,0,6,0" />
+                                    <Button Grid.Column="2"
+                                            Content="デフォルトに戻す"
+                                            Style="{StaticResource Win98Button}"
+                                            Command="{Binding ResetExcludePatternsCommand}" />
+                                </Grid>
+
+                                <!-- Preset Chips -->
+                                <StackPanel Grid.Row="2" Margin="0,0,0,8">
+                                    <TextBlock Text="よく使う除外パターン（クリックで追加）:"
+                                               Foreground="{StaticResource Win98MutedTextBrush}"
+                                               Margin="0,0,0,4" />
+                                    <ItemsControl ItemsSource="{Binding QuickPresetPatterns}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Button Content="{Binding StringFormat='+ {0}'}"
+                                                        Style="{StaticResource Win98ChipButton}"
+                                                        Command="{Binding DataContext.AddPresetPatternCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+
+                                <!-- Active Exclusion List -->
+                                <DockPanel Grid.Row="3">
+                                    <TextBlock DockPanel.Dock="Top"
+                                               Text="現在有効な除外パターン（親フォルダが選択されていても常に同期ブロックされます）:"
+                                               Foreground="{StaticResource Win98MutedTextBrush}"
+                                               Margin="0,0,0,4" />
+                                    <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                                            BorderThickness="0,0,1,1">
+                                        <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                                BorderThickness="1,1,0,0">
+                                            <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                                    BorderThickness="0,0,1,1">
+                                                <Border BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                                                        BorderThickness="1,1,0,0"
+                                                        Background="{StaticResource Win98WindowBrush}"
+                                                        Padding="6">
+                                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                                        <ItemsControl ItemsSource="{Binding ExcludePatterns}">
+                                                            <ItemsControl.ItemsPanel>
+                                                                <ItemsPanelTemplate>
+                                                                    <WrapPanel />
+                                                                </ItemsPanelTemplate>
+                                                            </ItemsControl.ItemsPanel>
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate>
+                                                                    <Border Background="{StaticResource Win98FaceBrush}"
+                                                                            BorderBrush="{StaticResource Win98ShadowBrush}"
+                                                                            BorderThickness="0,0,1,1"
+                                                                            Margin="0,0,6,6">
+                                                                        <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                                                                                BorderThickness="1,1,0,0"
+                                                                                Padding="6,2">
+                                                                            <StackPanel Orientation="Horizontal">
+                                                                                <TextBlock Text="{Binding}"
+                                                                                           FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                                           FontSize="12"
+                                                                                           VerticalAlignment="Center" />
+                                                                                <Button Content="×"
+                                                                                        Style="{StaticResource Win98FlatButton}"
+                                                                                        FontWeight="Bold"
+                                                                                        Padding="4,0"
+                                                                                        MinHeight="18"
+                                                                                        Margin="5,0,0,0"
+                                                                                        ToolTip="この除外ルールを削除"
+                                                                                        Command="{Binding DataContext.RemoveExcludePatternCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                                        CommandParameter="{Binding}" />
+                                                                            </StackPanel>
+                                                                        </Border>
+                                                                    </Border>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                    </ScrollViewer>
+                                                </Border>
+                                            </Border>
+                                        </Border>
+                                    </Border>
+                                </DockPanel>
+                            </Grid>
+                        </TabItem>
+
+                        <!-- TAB 3: SYNC HISTORY LOG -->
+                        <TabItem Header="同期履歴ログ">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+
+                                <DockPanel Grid.Row="0" Margin="0,0,0,6">
+                                    <TextBlock Text="リアルタイム同期・削除・エラー履歴（最新500件）"
+                                               Foreground="{StaticResource Win98MutedTextBrush}"
+                                               VerticalAlignment="Center" />
+                                    <Button DockPanel.Dock="Right"
+                                            Content="ログをクリア"
+                                            Style="{StaticResource Win98Button}"
+                                            Command="{Binding ClearLogsCommand}" />
+                                </DockPanel>
+
+                                <Border Grid.Row="1"
+                                        BorderBrush="{StaticResource Win98HighlightBrush}"
+                                        BorderThickness="0,0,1,1">
+                                    <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                            BorderThickness="1,1,0,0">
+                                        <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                                BorderThickness="0,0,1,1">
+                                            <Border BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                                                    BorderThickness="1,1,0,0"
+                                                    Background="{StaticResource Win98WindowBrush}">
+                                                <DataGrid ItemsSource="{Binding Logs}"
+                                                          AutoGenerateColumns="False"
+                                                          IsReadOnly="True"
+                                                          HeadersVisibility="Column"
+                                                          GridLinesVisibility="Horizontal"
+                                                          HorizontalGridLinesBrush="{StaticResource Win98GridLineBrush}"
+                                                          Background="{StaticResource Win98WindowBrush}"
+                                                          RowBackground="{StaticResource Win98WindowBrush}"
+                                                          AlternatingRowBackground="{StaticResource Win98AltRowBrush}"
+                                                          Foreground="{StaticResource Win98TextBrush}"
+                                                          BorderThickness="0"
+                                                          RowHeight="26"
+                                                          CanUserAddRows="False"
+                                                          CanUserDeleteRows="False"
+                                                          ColumnHeaderStyle="{StaticResource Win98DataGridColumnHeaderStyle}"
+                                                          CellStyle="{StaticResource Win98DataGridCellStyle}">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="時刻"
+                                                                            Binding="{Binding Timestamp, StringFormat='HH:mm:ss'}"
+                                                                            Width="78" />
+                                                        <DataGridTextColumn Header="プロファイル"
+                                                                            Binding="{Binding ProfileName}"
+                                                                            Width="136">
+                                                            <DataGridTextColumn.ElementStyle>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="VerticalAlignment" Value="Center" />
+                                                                    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+                                                                </Style>
+                                                            </DataGridTextColumn.ElementStyle>
+                                                        </DataGridTextColumn>
+                                                        <DataGridTemplateColumn Header="種別" Width="74">
+                                                            <DataGridTemplateColumn.CellTemplate>
+                                                                <DataTemplate>
+                                                                    <TextBlock Text="{Binding Action, Converter={StaticResource LogActionLabel}}"
+                                                                               FontWeight="Bold"
+                                                                               VerticalAlignment="Center">
+                                                                        <TextBlock.Style>
+                                                                            <Style TargetType="TextBlock">
+                                                                                <Setter Property="Foreground" Value="{Binding Action, Converter={StaticResource LogActionBrush}}" />
+                                                                                <Style.Triggers>
+                                                                                    <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True">
+                                                                                        <Setter Property="Foreground" Value="{StaticResource Win98HighlightBrush}" />
+                                                                                    </DataTrigger>
+                                                                                </Style.Triggers>
+                                                                            </Style>
+                                                                        </TextBlock.Style>
+                                                                    </TextBlock>
+                                                                </DataTemplate>
+                                                            </DataGridTemplateColumn.CellTemplate>
+                                                        </DataGridTemplateColumn>
+                                                        <DataGridTextColumn Header="対象ファイル"
+                                                                            Binding="{Binding RelativePath}"
+                                                                            Width="240">
+                                                            <DataGridTextColumn.ElementStyle>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="VerticalAlignment" Value="Center" />
+                                                                    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+                                                                    <Setter Property="FontFamily" Value="{StaticResource AppMonoFontFamily}" />
+                                                                </Style>
+                                                            </DataGridTextColumn.ElementStyle>
+                                                        </DataGridTextColumn>
+                                                        <DataGridTextColumn Header="メッセージ"
+                                                                            Binding="{Binding Message}"
+                                                                            Width="*">
+                                                            <DataGridTextColumn.ElementStyle>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="VerticalAlignment" Value="Center" />
+                                                                    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+                                                                </Style>
+                                                            </DataGridTextColumn.ElementStyle>
+                                                        </DataGridTextColumn>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                            </Border>
+                                        </Border>
+                                    </Border>
+                                </Border>
+                            </Grid>
+                        </TabItem>
+                    </TabControl>
+                </Grid>
+            </Grid>
+        </Grid>
+
+        <!-- ==================== CLASSIC WINDOWS 98 STATUS BAR ==================== -->
+        <Border Grid.Row="1"
+                Background="{StaticResource Win98FaceBrush}"
+                BorderBrush="{StaticResource Win98ShadowBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="4,3">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="4" />
+                    <ColumnDefinition Width="140" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Left Status Pane (Sunken) -->
+                <Border Grid.Column="0"
+                        BorderBrush="{StaticResource Win98HighlightBrush}"
+                        BorderThickness="0,0,1,1">
+                    <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                            BorderThickness="1,1,0,0"
+                            Padding="6,2">
+                        <TextBlock Text="{Binding StatusMessage}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                    </Border>
+                </Border>
+
+                <!-- Right Progress Pane (Sunken) -->
+                <Border Grid.Column="2"
+                        BorderBrush="{StaticResource Win98HighlightBrush}"
+                        BorderThickness="0,0,1,1">
+                    <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                            BorderThickness="1,1,0,0"
+                            Padding="3,2">
+                        <Grid>
+                            <TextBlock Text="待機中"
+                                       FontSize="12"
+                                       Foreground="{StaticResource Win98MutedTextBrush}"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       Visibility="{Binding IsBusy, Converter={StaticResource InvBoolToVis}}" />
+                            <ProgressBar Style="{StaticResource Win98ProgressBar}"
+                                         IsIndeterminate="True"
+                                         VerticalAlignment="Center"
+                                         Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}" />
+                        </Grid>
+                    </Border>
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

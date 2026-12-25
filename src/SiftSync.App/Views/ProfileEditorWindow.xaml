@@ -1,0 +1,154 @@
+<Window x:Class="SiftSync.App.Views.ProfileEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="同期プロファイル設定"
+        Width="680"
+        MinWidth="560"
+        MinHeight="360"
+        SizeToContent="Height"
+        ResizeMode="CanResize"
+        WindowStartupLocation="CenterOwner"
+        Style="{StaticResource Win98WindowStyle}">
+
+    <StackPanel Margin="12">
+        <!-- Header Banner -->
+        <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                BorderThickness="0,0,1,1"
+                Margin="0,0,0,10">
+            <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                    BorderThickness="1,1,0,0"
+                    Background="{StaticResource Win98TitleBarBrush}"
+                    Padding="8,5">
+                <StackPanel>
+                    <TextBlock x:Name="HeaderTitle"
+                               Text="同期プロファイル設定"
+                               FontSize="14"
+                               FontWeight="Bold"
+                               Foreground="{StaticResource Win98TitleBarTextBrush}" />
+                    <TextBlock Text="同期元フォルダと同期先フォルダを指定してください。"
+                               FontSize="12"
+                               Foreground="{StaticResource Win98TitleBarSubTextBrush}"
+                               Margin="0,2,0,0" />
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <!-- Basic Settings Group -->
+        <GroupBox Header="基本設定"
+                  Style="{StaticResource Win98GroupBox}"
+                  Margin="0,0,0,10">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="6" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="6" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Profile Name -->
+                <TextBlock Grid.Row="0" Grid.Column="0"
+                           Text="プロファイル名:"
+                           VerticalAlignment="Center"
+                           MinWidth="104"
+                           Margin="0,0,8,0" />
+                <TextBox x:Name="NameBox"
+                         Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2"
+                         Style="{StaticResource Win98TextBox}"
+                         TextChanged="OnPathOrNameChanged" />
+
+                <!-- Source Path -->
+                <TextBlock Grid.Row="2" Grid.Column="0"
+                           Text="同期元フォルダ:"
+                           VerticalAlignment="Center"
+                           MinWidth="104"
+                           Margin="0,0,8,0" />
+                <TextBox x:Name="SourcePathBox"
+                         Grid.Row="2" Grid.Column="1"
+                         Style="{StaticResource Win98TextBox}"
+                         FontFamily="{StaticResource AppMonoFontFamily}"
+                         Margin="0,0,6,0"
+                         TextChanged="OnPathOrNameChanged" />
+                <Button Grid.Row="2" Grid.Column="2"
+                        Content="参照..."
+                        Style="{StaticResource Win98Button}"
+                        MinWidth="68"
+                        Click="OnBrowseSourceClick" />
+
+                <!-- Destination Path -->
+                <TextBlock Grid.Row="4" Grid.Column="0"
+                           Text="同期先フォルダ:"
+                           FontWeight="Bold"
+                           VerticalAlignment="Center"
+                           MinWidth="104"
+                           Margin="0,0,8,0" />
+                <TextBox x:Name="DestinationPathBox"
+                         Grid.Row="4" Grid.Column="1"
+                         Style="{StaticResource Win98TextBox}"
+                         FontFamily="{StaticResource AppMonoFontFamily}"
+                         Margin="0,0,6,0"
+                         TextChanged="OnPathOrNameChanged" />
+                <Button Grid.Row="4" Grid.Column="2"
+                        Content="参照..."
+                        Style="{StaticResource Win98Button}"
+                        MinWidth="68"
+                        Click="OnBrowseDestinationClick" />
+            </Grid>
+        </GroupBox>
+
+        <!-- Live Validation Banner -->
+        <Border x:Name="ValidationBanner"
+                Background="{StaticResource Win98InfoBgBrush}"
+                BorderBrush="#804000"
+                BorderThickness="1"
+                Padding="8,6"
+                Margin="0,0,0,10"
+                Visibility="Collapsed">
+            <TextBlock x:Name="ValidationText"
+                       Foreground="{StaticResource Win98TextBrush}"
+                       TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Options -->
+        <GroupBox Header="同期オプション"
+                  Style="{StaticResource Win98GroupBox}"
+                  Margin="0,0,0,12">
+            <StackPanel>
+                <CheckBox x:Name="AutoSyncCheck"
+                          Content="ファイル変更を検知してリアルタイム自動同期する"
+                          Margin="0,0,0,6" />
+                <CheckBox x:Name="CleanOrphansCheck"
+                          Content="選択解除・削除されたファイルを同期先フォルダからも自動削除する"
+                          Checked="OnOptionChanged"
+                          Unchecked="OnOptionChanged"
+                          Margin="0,0,0,6" />
+                <CheckBox x:Name="RespectGitIgnoreCheck"
+                          Content=".gitignore のルールを自動で除外対象にする"
+                          Margin="0,0,0,6" />
+                <CheckBox x:Name="UseHashCheck"
+                          Content="更新日時が異なる場合に内容ハッシュ(SHA-256)で一致判定する" />
+            </StackPanel>
+        </GroupBox>
+
+        <!-- Buttons -->
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="SaveButton"
+                    Content="OK"
+                    Style="{StaticResource Win98DefaultButton}"
+                    MinWidth="76"
+                    Margin="0,0,6,0"
+                    IsDefault="True"
+                    Click="OnSaveClick" />
+            <Button Content="キャンセル"
+                    Style="{StaticResource Win98Button}"
+                    MinWidth="76"
+                    IsCancel="True"
+                    Click="OnCancelClick" />
+        </StackPanel>
+    </StackPanel>
+</Window>

@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SiftSync.Core/SiftSync.Core.csproj" />
+    <Project Path="src/SiftSync.App/SiftSync.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SiftSync.Core.Tests/SiftSync.Core.Tests.csproj" />
+  </Folder>
+</Solution>
