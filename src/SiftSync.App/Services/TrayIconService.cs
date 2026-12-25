@@ -1,6 +1,5 @@
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
+using System.IO;
 using System.Windows.Forms;
 using SiftSync.App.ViewModels;
 
@@ -8,14 +7,13 @@ namespace SiftSync.App.Services;
 
 public sealed class TrayIconService : IDisposable
 {
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool DestroyIcon(IntPtr hIcon);
+    private static readonly Uri AppIconUri = new("pack://application:,,,/Resources/app.ico", UriKind.Absolute);
 
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _contextMenu;
     private readonly Font _boldMenuFont;
     private readonly ToolStripMenuItem _pauseMenuItem;
-    private Icon? _currentIcon;
+    private readonly Icon? _appIcon;
     private bool _disposed;
 
     public event EventHandler? OpenRequested;
@@ -48,10 +46,10 @@ public sealed class TrayIconService : IDisposable
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(exitItem);
 
-        _currentIcon = CreateStatusIcon(ProfileHealthState.Synced);
+        _appIcon = LoadAppIcon();
         _notifyIcon = new NotifyIcon
         {
-            Icon = _currentIcon,
+            Icon = _appIcon ?? SystemIcons.Application,
             Text = "SiftSync",
             ContextMenuStrip = _contextMenu,
             Visible = true
@@ -63,11 +61,6 @@ public sealed class TrayIconService : IDisposable
     public void UpdateState(ProfileHealthState state, string tooltipText, bool isGloballyPaused)
     {
         if (_disposed) return;
-
-        var oldIcon = _currentIcon;
-        _currentIcon = CreateStatusIcon(state);
-        _notifyIcon.Icon = _currentIcon;
-        oldIcon?.Dispose();
 
         // NotifyIcon.Text is limited to 63 chars on Windows
         _notifyIcon.Text = TruncateNotifyIconText(tooltipText, 63);
@@ -96,68 +89,21 @@ public sealed class TrayIconService : IDisposable
         return text[..cut] + "...";
     }
 
-    private static Icon CreateStatusIcon(ProfileHealthState state)
+    private static Icon? LoadAppIcon()
     {
-        var accent = state switch
+        var resourceInfo = System.Windows.Application.GetResourceStream(AppIconUri);
+        if (resourceInfo?.Stream is null)
         {
-            ProfileHealthState.Synced => Color.FromArgb(16, 185, 129),   // Emerald
-            ProfileHealthState.Pending => Color.FromArgb(245, 158, 11),  // Amber
-            ProfileHealthState.Syncing => Color.FromArgb(56, 189, 248),  // Sky
-            ProfileHealthState.Error => Color.FromArgb(239, 68, 68),     // Red
-            _ => Color.FromArgb(100, 116, 139)                           // Slate
-        };
-
-        using var bmp = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-
-            // Dark slate rounded background
-            using var bgBrush = new SolidBrush(Color.FromArgb(15, 23, 42));
-            using var bgPath = CreateRoundedRect(new Rectangle(1, 1, 30, 30), 8);
-            g.FillPath(bgBrush, bgPath);
-
-            // Colored outer ring
-            using var borderPen = new Pen(accent, 2.5f);
-            g.DrawPath(borderPen, bgPath);
-
-            // Minimalist sync arrows (dual arcs)
-            using var arrowPen = new Pen(Color.FromArgb(248, 250, 252), 2.6f)
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round
-            };
-            g.DrawArc(arrowPen, 7, 7, 18, 18, 200, 135);
-            g.DrawArc(arrowPen, 7, 7, 18, 18, 20, 135);
-
-            // Status indicator dot
-            using var dotBrush = new SolidBrush(accent);
-            g.FillEllipse(dotBrush, 12, 12, 8, 8);
+            return null;
         }
 
-        var hIcon = bmp.GetHicon();
-        try
-        {
-            using var temp = Icon.FromHandle(hIcon);
-            return (Icon)temp.Clone();
-        }
-        finally
-        {
-            DestroyIcon(hIcon);
-        }
-    }
+        using var stream = resourceInfo.Stream;
+        using var ms = new MemoryStream();
+        stream.CopyTo(ms);
+        ms.Position = 0;
 
-    private static GraphicsPath CreateRoundedRect(Rectangle bounds, int radius)
-    {
-        var d = radius * 2;
-        var path = new GraphicsPath();
-        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
+        using var icon = new Icon(ms, SystemInformation.SmallIconSize);
+        return (Icon)icon.Clone();
     }
 
     public void Dispose()
@@ -169,6 +115,6 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon.Dispose();
         _contextMenu.Dispose();
         _boldMenuFont.Dispose();
-        _currentIcon?.Dispose();
+        _appIcon?.Dispose();
     }
 }
