@@ -47,3 +47,7 @@ dotnet run --project tests/SiftSync.Core.Tests/SiftSync.Core.Tests.csproj
 `src/SiftSync.App/bin/Release/net10.0-windows/SiftSync.exe`
 
 設定ファイルは `%AppData%\SiftSync\settings.json` に保存されます。
+
+## 生成AIの使用について
+
+このアプリの作成には生成AIをとても活用しています
