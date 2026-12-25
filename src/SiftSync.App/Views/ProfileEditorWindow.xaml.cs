@@ -123,7 +123,7 @@ public partial class ProfileEditorWindow : Window
             return false;
         }
 
-        var check = _engine.ValidatePaths(temp);
+        var check = _engine.ValidatePaths(temp, _otherProfiles);
         if (check.IsBlocked)
         {
             errors.AddRange(check.Warnings);
@@ -132,24 +132,8 @@ public partial class ProfileEditorWindow : Window
 
         warnings.AddRange(check.Warnings);
 
-        // Security / data-safety: prevent two profiles from sharing or nesting destination folders
-        // (otherwise CleanOrphansInDestination would delete each other's synced files)
         if (PathNormalizer.TryNormalizeFullPath(temp.DestinationPath, out var normDest, out _))
         {
-            foreach (var other in _otherProfiles)
-            {
-                if (other.Id == _workingCopy.Id) continue;
-                if (!PathNormalizer.TryNormalizeFullPath(other.DestinationPath, out var otherDest, out _)) continue;
-
-                if (PathNormalizer.IsSamePath(normDest, otherDest) ||
-                    PathNormalizer.IsSubPathOf(normDest, otherDest) ||
-                    PathNormalizer.IsSubPathOf(otherDest, normDest))
-                {
-                    errors.Add($"別のプロファイル「{other.Name}」と同期先フォルダが重複または包含関係にあるため、誤削除防止のため設定できません。専用の別フォルダを指定してください。");
-                    return false;
-                }
-            }
-
             // Warn when targeting a non-empty existing destination folder with orphan cleanup enabled
             if (CleanOrphansCheck.IsChecked == true && Directory.Exists(normDest))
             {

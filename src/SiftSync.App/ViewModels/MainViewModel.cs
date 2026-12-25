@@ -61,7 +61,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public event EventHandler<ProfileHealthState>? AggregateStateChanged;
     public event Func<SyncProfile?, SyncProfile?>? RequestProfileEditor;
     public event Func<string, string, bool>? RequestConfirmation;
-    public event Func<SyncProfile, ReverseSyncPlan, (IReadOnlyList<string> SelectedPaths, bool AutoSelectNewFiles)?>? RequestReverseSyncApproval;
+    public event Func<SyncProfile, ReverseSyncPlan, (IReadOnlyList<ReverseSyncApprovedItem> ApprovedItems, bool AutoSelectNewFiles)?>? RequestReverseSyncApproval;
     public event Action<string, string, bool>? RequestNotification;
 
     public ProfileItemViewModel? SelectedProfile
@@ -515,81 +515,100 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var gate = _profileLocks.GetOrAdd(profileVm.Id, _ => new SemaphoreSlim(1, 1));
         var ct = _disposeCts.Token;
 
-        // Phase 1: Plan reverse sync under per-profile lock, then release before showing modal UI
-        SyncProfile planSnapshot = null!;
-        ReverseSyncPlan plan;
-        var planTrackedBusy = false;
+        // Security: mark reverse review active and pause watcher BEFORE acquiring/releasing Phase 1 lock
+        // so queued forward syncs (tray "Sync All" or watcher bursts) cannot race in between Plan and Preview.
+        _profilesInReverseReview[profileVm.Id] = 0;
 
         try
         {
-            await gate.WaitAsync(ct);
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
-        {
-            return;
-        }
-
-        try
-        {
-            if (_disposed) return;
-
             await _dispatcher.InvokeAsync(() =>
             {
-                planSnapshot = profileVm.Profile.Clone();
-                IncrementBusy();
-                planTrackedBusy = true;
-                StatusMessage = $"同期先の変更を確認中: {profileVm.Name}...";
+                if (_disposed) return;
+                CancelSelectionSyncDebounce(profileVm.Id);
+                StopWatcherFor(profileVm.Id);
             });
 
-            plan = await Task.Run(() => _engine.PlanReverseSync(planSnapshot, ct), ct);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (Exception ex)
-        {
-            if (!_disposed)
+            // Phase 1: Plan reverse sync under per-profile lock, then release before showing modal UI
+            SyncProfile planSnapshot = null!;
+            List<SyncProfile> otherSnapshots = [];
+            ReverseSyncPlan plan;
+            var planTrackedBusy = false;
+
+            try
             {
-                await _dispatcher.InvokeAsync(() =>
-                {
-                    if (_disposed) return;
-                    AddLog(profileVm.Id, profileVm.Name, SyncLogAction.Error, string.Empty,
-                        $"同期先の確認中にエラーが発生しました: {ex.Message}");
-                    StatusMessage = $"逆反映の確認エラー: {ex.Message}";
-                    RequestNotification?.Invoke("同期先 → 同期元へ反映", $"同期先の確認中にエラーが発生しました:\n{ex.Message}", true);
-                });
+                await gate.WaitAsync(ct);
             }
-            return;
-        }
-        finally
-        {
-            if (!_disposed && planTrackedBusy)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
-                await _dispatcher.InvokeAsync(() =>
-                {
-                    if (!_disposed) DecrementBusy();
-                });
+                return;
             }
 
             try
             {
-                gate.Release();
+                if (_disposed) return;
+
+                var stillExists = false;
+                await _dispatcher.InvokeAsync(() =>
+                {
+                    if (_disposed) return;
+                    stillExists = Profiles.Any(p => p.Id == profileVm.Id);
+                    if (!stillExists) return;
+
+                    planSnapshot = profileVm.Profile.Clone();
+                    otherSnapshots = SnapshotOtherProfiles(profileVm.Id);
+                    IncrementBusy();
+                    planTrackedBusy = true;
+                    StatusMessage = $"同期先の変更を確認中: {profileVm.Name}...";
+                });
+
+                if (!stillExists) return;
+
+                plan = await Task.Run(() => _engine.PlanReverseSync(planSnapshot, otherSnapshots, ct), ct);
             }
-            catch (ObjectDisposedException)
+            catch (OperationCanceledException)
             {
-                // Disposed during shutdown
+                return;
             }
-        }
+            catch (Exception ex)
+            {
+                if (!_disposed)
+                {
+                    await _dispatcher.InvokeAsync(() =>
+                    {
+                        if (_disposed) return;
+                        AddLog(profileVm.Id, profileVm.Name, SyncLogAction.Error, string.Empty,
+                            $"同期先の確認中にエラーが発生しました: {ex.Message}");
+                        StatusMessage = $"逆反映の確認エラー: {ex.Message}";
+                        RequestNotification?.Invoke("同期先 → 同期元へ反映", $"同期先の確認中にエラーが発生しました:\n{ex.Message}", true);
+                    });
+                }
+                return;
+            }
+            finally
+            {
+                if (!_disposed && planTrackedBusy)
+                {
+                    await _dispatcher.InvokeAsync(() =>
+                    {
+                        if (!_disposed) DecrementBusy();
+                    });
+                }
 
-        if (_disposed) return;
+                try
+                {
+                    gate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Disposed during shutdown
+                }
+            }
 
-        // Phase 2: Handle safety block, no-op, or user preview & selection on UI thread
-        (IReadOnlyList<string> SelectedPaths, bool AutoSelectNewFiles)? approval = null;
-        var enteredReverseReview = false;
+            if (_disposed) return;
 
-        try
-        {
+            // Phase 2: Handle safety block, no-op, or user preview & selection on UI thread
+            (IReadOnlyList<ReverseSyncApprovedItem> ApprovedItems, bool AutoSelectNewFiles)? approval = null;
+
             await _dispatcher.InvokeAsync(() =>
             {
                 if (_disposed || !Profiles.Any(p => p.Id == profileVm.Id)) return;
@@ -616,21 +635,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                // Pause watcher and guard against concurrent forward sync (e.g. tray "Sync All")
-                // while the user is reviewing files in the modal preview dialog.
-                _profilesInReverseReview[profileVm.Id] = 0;
-                enteredReverseReview = true;
-                CancelSelectionSyncDebounce(profileVm.Id);
-                StopWatcherFor(profileVm.Id);
-
                 approval = RequestReverseSyncApproval?.Invoke(planSnapshot, plan);
-                if (approval is null || approval.Value.SelectedPaths.Count == 0)
+                if (approval is null || approval.Value.ApprovedItems.Count == 0)
                 {
                     StatusMessage = "同期元への反映をキャンセルしました";
                 }
             });
 
-            if (_disposed || approval is null || approval.Value.SelectedPaths.Count == 0)
+            if (_disposed || approval is null || approval.Value.ApprovedItems.Count == 0)
             {
                 return;
             }
@@ -638,31 +650,28 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             // Phase 3: Apply selected reverse changes under per-profile lock while watcher remains paused
             await ApplyReverseSyncProfileAsync(
                 profileVm,
-                approval.Value.SelectedPaths,
+                approval.Value.ApprovedItems,
                 approval.Value.AutoSelectNewFiles);
         }
         finally
         {
-            if (enteredReverseReview)
+            _profilesInReverseReview.TryRemove(profileVm.Id, out _);
+            if (!_disposed)
             {
-                _profilesInReverseReview.TryRemove(profileVm.Id, out _);
-                if (!_disposed)
+                await _dispatcher.InvokeAsync(() =>
                 {
-                    await _dispatcher.InvokeAsync(() =>
+                    if (!_disposed && Profiles.Any(p => p.Id == profileVm.Id))
                     {
-                        if (!_disposed && Profiles.Any(p => p.Id == profileVm.Id))
-                        {
-                            RestartWatcherFor(profileVm.Profile);
-                        }
-                    });
-                }
+                        RestartWatcherFor(profileVm.Profile);
+                    }
+                });
             }
         }
     }
 
     private async Task ApplyReverseSyncProfileAsync(
         ProfileItemViewModel profileVm,
-        IReadOnlyList<string> selectedPaths,
+        IReadOnlyList<ReverseSyncApprovedItem> approvedItems,
         bool autoSelectNewFiles)
     {
         if (_disposed) return;
@@ -686,6 +695,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             var stillExists = false;
             SyncProfile applySnapshot = null!;
+            List<SyncProfile> otherSnapshots = [];
             await _dispatcher.InvokeAsync(() =>
             {
                 if (_disposed) return;
@@ -693,6 +703,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 if (!stillExists) return;
 
                 applySnapshot = profileVm.Profile.Clone();
+                otherSnapshots = SnapshotOtherProfiles(profileVm.Id);
                 profileVm.IsSyncing = true;
                 IncrementBusy();
                 trackedBusy = true;
@@ -707,10 +718,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (!stillExists) return;
 
             var reverseResult = await Task.Run(
-                () => _engine.ApplyReverseSyncAsync(applySnapshot, selectedPaths, ct),
+                () => _engine.ApplyReverseSyncAsync(applySnapshot, approvedItems, otherSnapshots, ct),
                 ct);
 
             SyncProfile postScanSnapshot = null!;
+            List<SyncProfile> postOtherSnapshots = [];
             await _dispatcher.InvokeAsync(() =>
             {
                 if (_disposed) return;
@@ -733,9 +745,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
                 SaveSettings();
                 postScanSnapshot = profileVm.Profile.Clone();
+                postOtherSnapshots = SnapshotOtherProfiles(profileVm.Id);
             });
 
-            var postScan = await Task.Run(() => _engine.Scan(postScanSnapshot, ct), ct);
+            var postScan = await Task.Run(() => _engine.Scan(postScanSnapshot, postOtherSnapshots, ct), ct);
 
             await _dispatcher.InvokeAsync(() =>
             {
@@ -841,9 +854,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (_disposed) return;
 
             SyncProfile profileSnapshot = null!;
+            List<SyncProfile> otherSnapshots = [];
+            var stillExists = false;
             await _dispatcher.InvokeAsync(() =>
             {
+                if (_disposed) return;
+                stillExists = Profiles.Any(p => p.Id == profileVm.Id);
+                if (!stillExists) return;
+
                 profileSnapshot = profileVm.Profile.Clone();
+                otherSnapshots = SnapshotOtherProfiles(profileVm.Id);
                 if (updateActiveTree && SelectedProfile?.Id == profileVm.Id)
                 {
                     IncrementBusy();
@@ -852,7 +872,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 }
             });
 
-            var scanResult = await Task.Run(() => _engine.Scan(profileSnapshot, ct), ct);
+            if (!stillExists) return;
+
+            var scanResult = await Task.Run(() => _engine.Scan(profileSnapshot, otherSnapshots, ct), ct);
 
             await _dispatcher.InvokeAsync(() =>
             {
@@ -928,12 +950,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var trackedBusy = false;
         try
         {
-            if (_disposed) return;
+            // Re-check after acquiring lock to prevent queued forward syncs racing with Reverse Sync review
+            if (_disposed || _profilesInReverseReview.ContainsKey(profileVm.Id)) return;
 
+            var stillExists = false;
             SyncProfile syncSnapshot = null!;
+            List<SyncProfile> otherSnapshots = [];
             await _dispatcher.InvokeAsync(() =>
             {
+                if (_disposed || _profilesInReverseReview.ContainsKey(profileVm.Id)) return;
+                stillExists = Profiles.Any(p => p.Id == profileVm.Id);
+                if (!stillExists) return;
+
                 syncSnapshot = profileVm.Profile.Clone();
+                otherSnapshots = SnapshotOtherProfiles(profileVm.Id);
                 profileVm.IsSyncing = true;
                 IncrementBusy();
                 trackedBusy = true;
@@ -945,10 +975,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 RaiseAggregateStateChanged();
             });
 
-            var syncResult = await Task.Run(() => _engine.SynchronizeAsync(syncSnapshot, ct), ct);
+            if (!stillExists) return;
+
+            var syncResult = await Task.Run(() => _engine.SynchronizeAsync(syncSnapshot, otherSnapshots, ct), ct);
 
             // Re-capture latest selection snapshot for post-scan so any checkbox click during sync is reflected
             SyncProfile postScanSnapshot = null!;
+            List<SyncProfile> postOtherSnapshots = [];
             await _dispatcher.InvokeAsync(() =>
             {
                 if (syncResult.ErrorCount == 0 && !syncResult.BlockedBySafetyCheck)
@@ -956,9 +989,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     profileVm.Profile.LastSyncedAt = syncSnapshot.LastSyncedAt;
                 }
                 postScanSnapshot = profileVm.Profile.Clone();
+                postOtherSnapshots = SnapshotOtherProfiles(profileVm.Id);
             });
 
-            var postScan = await Task.Run(() => _engine.Scan(postScanSnapshot, ct), ct);
+            var postScan = await Task.Run(() => _engine.Scan(postScanSnapshot, postOtherSnapshots, ct), ct);
 
             await _dispatcher.InvokeAsync(() =>
             {
@@ -1204,6 +1238,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return true;
         }
 
+        if (SelectedProfile.Profile.ExcludePatterns.Count >= ExclusionMatcher.MaxRulesPerScope)
+        {
+            StatusMessage = $"除外パターンは最大 {ExclusionMatcher.MaxRulesPerScope} 件まで登録できます。";
+            return false;
+        }
+
         var active = SelectedProfile;
         active.Profile.ExcludePatterns.Add(trimmed);
         ExcludePatterns.Add(trimmed);
@@ -1415,6 +1455,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private List<SyncProfile> SnapshotOtherProfiles(Guid excludeProfileId)
+    {
+        return Profiles
+            .Where(p => p.Id != excludeProfileId)
+            .Select(p => p.Profile.Clone())
+            .ToList();
+    }
+
     private void OpenFolder(string? path)
     {
         if (!PathNormalizer.TryNormalizeFullPath(path, out var fullPath, out _))
@@ -1423,11 +1471,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        // Security: never pass arbitrary files/URLs to UseShellExecute=true.
-        // Only open verified existing directories via explorer.exe with ArgumentList.
+        // Security: never pass arbitrary files/URLs or symlinks pointing to UNC shares to explorer.exe.
         if (!Directory.Exists(fullPath))
         {
             StatusMessage = "フォルダはまだ存在しません（同期先フォルダは初回同期時に作成されます）。";
+            return;
+        }
+
+        if (PathNormalizer.HasReparsePointInPathOrAncestors(fullPath) ||
+            !PathNormalizer.TryResolveRealPath(fullPath, out var realPath) ||
+            !Directory.Exists(realPath))
+        {
+            StatusMessage = "安全のため、シンボリックリンク／ジャンクションまたは実体検証に失敗したフォルダは開けません。";
             return;
         }
 
@@ -1442,7 +1497,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 UseShellExecute = false
             };
-            psi.ArgumentList.Add(fullPath);
+            psi.ArgumentList.Add(realPath);
             using var _ = Process.Start(psi);
         }
         catch

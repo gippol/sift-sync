@@ -9,7 +9,7 @@ using SiftSync.Core.Models;
 namespace SiftSync.App.Views;
 
 public sealed record ReverseSyncApproval(
-    IReadOnlyList<string> SelectedRelativePaths,
+    IReadOnlyList<ReverseSyncApprovedItem> ApprovedItems,
     bool AutoSelectNewFiles);
 
 public partial class ReverseSyncWindow : Window
@@ -31,10 +31,15 @@ public partial class ReverseSyncWindow : Window
         UpdateCountText.Text = $"更新: {plan.UpdateFileCount} 件";
         NewCountText.Text = $"新規取り込み: {plan.NewFileCount} 件";
 
-        if (plan.ConflictFileCount > 0)
+        if (plan.ConflictFileCount > 0 || plan.HighRiskFileCount > 0)
         {
             ConflictBadge.Visibility = Visibility.Visible;
-            ConflictCountText.Text = $"同期元が新しい: {plan.ConflictFileCount} 件";
+            ConflictCountText.Text = (plan.ConflictFileCount, plan.HighRiskFileCount) switch
+            {
+                (> 0, > 0) => $"要注意: 競合 {plan.ConflictFileCount}件 / 危険ファイル {plan.HighRiskFileCount}件",
+                (> 0, 0) => $"同期元が新しい: {plan.ConflictFileCount} 件",
+                _ => $"要注意ファイル: {plan.HighRiskFileCount} 件"
+            };
             ConflictWarningBanner.Visibility = Visibility.Visible;
         }
 
@@ -116,18 +121,22 @@ public partial class ReverseSyncWindow : Window
 
     private void OnApplyClick(object sender, RoutedEventArgs e)
     {
-        var selectedPaths = _items
+        var approvedItems = _items
             .Where(i => i.IsSelected)
-            .Select(i => i.RelativePath)
+            .Select(i => new ReverseSyncApprovedItem(
+                i.Model.RelativePath,
+                i.Model.DestinationSha256,
+                i.Model.SourceSha256,
+                i.Model.Kind))
             .ToList();
 
-        if (selectedPaths.Count == 0)
+        if (approvedItems.Count == 0)
         {
             return;
         }
 
         ResultApproval = new ReverseSyncApproval(
-            selectedPaths,
+            approvedItems,
             AutoSelectNewCheck.IsChecked == true);
         DialogResult = true;
         Close();
@@ -168,26 +177,32 @@ public sealed class ReverseSyncCandidateItem : ObservableObject
         }
     }
 
-    public string KindLabel => Model.Kind switch
-    {
-        ReverseSyncChangeKind.NewInSource => "新規取り込み",
-        ReverseSyncChangeKind.ConflictSourceNewer => "同期元が新しい",
-        _ => "更新 (上書き)"
-    };
+    public string KindLabel => Model.IsHighRiskFile
+        ? (Model.Kind == ReverseSyncChangeKind.ConflictSourceNewer ? "競合・要注意" : "要注意ファイル")
+        : Model.Kind switch
+        {
+            ReverseSyncChangeKind.NewInSource => "新規取り込み",
+            ReverseSyncChangeKind.ConflictSourceNewer => "同期元が新しい",
+            _ => "更新 (上書き)"
+        };
 
-    public Brush KindBadgeBackground => Model.Kind switch
-    {
-        ReverseSyncChangeKind.NewInSource => NewBg,
-        ReverseSyncChangeKind.ConflictSourceNewer => ConflictBg,
-        _ => UpdateBg
-    };
+    public Brush KindBadgeBackground => Model.IsHighRiskFile
+        ? ConflictBg
+        : Model.Kind switch
+        {
+            ReverseSyncChangeKind.NewInSource => NewBg,
+            ReverseSyncChangeKind.ConflictSourceNewer => ConflictBg,
+            _ => UpdateBg
+        };
 
-    public Brush KindBadgeForeground => Model.Kind switch
-    {
-        ReverseSyncChangeKind.NewInSource => NewFg,
-        ReverseSyncChangeKind.ConflictSourceNewer => ConflictFg,
-        _ => UpdateFg
-    };
+    public Brush KindBadgeForeground => Model.IsHighRiskFile
+        ? ConflictFg
+        : Model.Kind switch
+        {
+            ReverseSyncChangeKind.NewInSource => NewFg,
+            ReverseSyncChangeKind.ConflictSourceNewer => ConflictFg,
+            _ => UpdateFg
+        };
 
     public string SizeSummary => Model.Kind == ReverseSyncChangeKind.NewInSource
         ? FormatBytes(Model.DestinationSizeBytes)
@@ -201,9 +216,13 @@ public sealed class ReverseSyncCandidateItem : ObservableObject
         get
         {
             var destTime = Model.DestinationLastWriteTimeUtc.ToLocalTime().ToString("yyyy/MM/dd HH:mm:ss");
+            var highRiskNote = Model.IsHighRiskFile
+                ? $"\n⚠ 要注意: {Model.HighRiskReason ?? "設定または実行可能ファイル"}（初期状態でチェックを外しています）"
+                : string.Empty;
+
             if (Model.Kind == ReverseSyncChangeKind.NewInSource)
             {
-                return $"{RelativePath}\n種別: 新規取り込み（同期元に存在しません）\n同期先サイズ: {FormatBytes(Model.DestinationSizeBytes)}\n同期先更新日時: {destTime}";
+                return $"{RelativePath}\n種別: 新規取り込み（同期元に存在しません）\n同期先サイズ: {FormatBytes(Model.DestinationSizeBytes)}\n同期先更新日時: {destTime}{highRiskNote}";
             }
 
             var srcTime = Model.SourceLastWriteTimeUtc?.ToLocalTime().ToString("yyyy/MM/dd HH:mm:ss") ?? "-";
@@ -214,7 +233,7 @@ public sealed class ReverseSyncCandidateItem : ObservableObject
                 ? "\n※ このファイルは現在プロファイルの同期選択対象外です。"
                 : string.Empty;
 
-            return $"{RelativePath}\n同期元: {FormatBytes(Model.SourceSizeBytes ?? 0)} ({srcTime})\n同期先: {FormatBytes(Model.DestinationSizeBytes)} ({destTime}){conflictNote}{selectionNote}";
+            return $"{RelativePath}\n同期元: {FormatBytes(Model.SourceSizeBytes ?? 0)} ({srcTime})\n同期先: {FormatBytes(Model.DestinationSizeBytes)} ({destTime}){conflictNote}{highRiskNote}{selectionNote}";
         }
     }
 

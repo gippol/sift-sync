@@ -72,7 +72,7 @@ public partial class MainWindow : Window
         return result == MessageBoxResult.Yes;
     }
 
-    private (IReadOnlyList<string> SelectedPaths, bool AutoSelectNewFiles)? ShowReverseSyncDialog(
+    private (IReadOnlyList<ReverseSyncApprovedItem> ApprovedItems, bool AutoSelectNewFiles)? ShowReverseSyncDialog(
         SyncProfile profile,
         ReverseSyncPlan plan)
     {
@@ -83,7 +83,7 @@ public partial class MainWindow : Window
 
         if (dialog.ShowDialog() == true && dialog.ResultApproval is { } approval)
         {
-            return (approval.SelectedRelativePaths, approval.AutoSelectNewFiles);
+            return (approval.ApprovedItems, approval.AutoSelectNewFiles);
         }
 
         return null;

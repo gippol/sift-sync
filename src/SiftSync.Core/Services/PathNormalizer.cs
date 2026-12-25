@@ -255,7 +255,8 @@ public static class PathNormalizer
 
     /// <summary>
     /// Checks whether a target path is a drive root, critical OS/Startup directory,
-    /// SiftSync's own config directory, or a sensitive user profile folder
+    /// SiftSync's own config/binary directory, or a sensitive user profile folder —
+    /// OR an ancestor directory containing any of those protected folders —
     /// that must never be written to (to prevent catastrophic deletion, overwrite, or RCE).
     /// </summary>
     public static bool IsProtectedSystemOrRootPath(string fullPath, out string? reason, string targetLabel = "同期先")
@@ -274,74 +275,206 @@ public static class PathNormalizer
             return true;
         }
 
-        var protectedFolders = new (Environment.SpecialFolder Folder, string Label, bool BlockDescendants)[]
+        var protectedFolders = new (Environment.SpecialFolder Folder, string Label, bool BlockDescendants, bool BlockAncestors)[]
         {
-            (Environment.SpecialFolder.Windows, "Windows システムフォルダ", true),
-            (Environment.SpecialFolder.System, "System32 フォルダ", true),
-            (Environment.SpecialFolder.SystemX86, "SysWOW64 フォルダ", true),
-            (Environment.SpecialFolder.ProgramFiles, "Program Files フォルダ", true),
-            (Environment.SpecialFolder.ProgramFilesX86, "Program Files (x86) フォルダ", true),
-            (Environment.SpecialFolder.CommonProgramFiles, "Common Program Files フォルダ", true),
-            (Environment.SpecialFolder.CommonProgramFilesX86, "Common Program Files (x86) フォルダ", true),
-            (Environment.SpecialFolder.Startup, "スタートアップフォルダ", true),
-            (Environment.SpecialFolder.CommonStartup, "共通スタートアップフォルダ", true),
-            (Environment.SpecialFolder.StartMenu, "スタートメニューフォルダ", true),
-            (Environment.SpecialFolder.CommonStartMenu, "共通スタートメニューフォルダ", true),
-            (Environment.SpecialFolder.CommonApplicationData, "ProgramData フォルダ", false),
-            (Environment.SpecialFolder.UserProfile, "ユーザーホームフォルダ直下", false),
-            (Environment.SpecialFolder.DesktopDirectory, "デスクトップ直下", false),
-            (Environment.SpecialFolder.MyDocuments, "ドキュメント直下", false),
-            (Environment.SpecialFolder.ApplicationData, "AppData\\Roaming 直下", false),
-            (Environment.SpecialFolder.LocalApplicationData, "AppData\\Local 直下", false)
+            (Environment.SpecialFolder.Windows, "Windows システムフォルダ", true, true),
+            (Environment.SpecialFolder.System, "System32 フォルダ", true, true),
+            (Environment.SpecialFolder.SystemX86, "SysWOW64 フォルダ", true, true),
+            (Environment.SpecialFolder.ProgramFiles, "Program Files フォルダ", true, true),
+            (Environment.SpecialFolder.ProgramFilesX86, "Program Files (x86) フォルダ", true, true),
+            (Environment.SpecialFolder.CommonProgramFiles, "Common Program Files フォルダ", true, true),
+            (Environment.SpecialFolder.CommonProgramFilesX86, "Common Program Files (x86) フォルダ", true, true),
+            (Environment.SpecialFolder.Startup, "スタートアップフォルダ", true, true),
+            (Environment.SpecialFolder.CommonStartup, "共通スタートアップフォルダ", true, true),
+            (Environment.SpecialFolder.StartMenu, "スタートメニューフォルダ", true, true),
+            (Environment.SpecialFolder.CommonStartMenu, "共通スタートメニューフォルダ", true, true),
+            (Environment.SpecialFolder.CommonApplicationData, "ProgramData フォルダ", false, true),
+            (Environment.SpecialFolder.UserProfile, "ユーザーホームフォルダ直下", false, true),
+            (Environment.SpecialFolder.DesktopDirectory, "デスクトップ直下", false, true),
+            (Environment.SpecialFolder.MyDocuments, "ドキュメント直下", false, true),
+            (Environment.SpecialFolder.ApplicationData, "AppData\\Roaming 直下", false, true),
+            (Environment.SpecialFolder.LocalApplicationData, "AppData\\Local 直下", false, true)
         };
 
-        foreach (var (folder, label, blockDescendants) in protectedFolders)
+        foreach (var (folder, label, blockDescendants, blockAncestors) in protectedFolders)
         {
             var specialPath = Environment.GetFolderPath(folder);
-            if (string.IsNullOrWhiteSpace(specialPath)) continue;
-            if (!TryNormalizeFullPath(specialPath, out var normSpecial, out _)) continue;
-
-            if (string.Equals(normalized, normSpecial, StringComparison.OrdinalIgnoreCase))
+            if (IsPathBlockedByProtectedEntry(normalized, specialPath, label, targetLabel, blockDescendants, blockAncestors, out reason))
             {
-                reason = $"安全のため「{label}」は{targetLabel}に指定できません。専用のサブフォルダを指定してください。";
-                return true;
-            }
-
-            if (blockDescendants && IsSubPathOf(normalized, normSpecial))
-            {
-                reason = $"安全のため「{label}」配下は{targetLabel}に指定できません。";
                 return true;
             }
         }
 
-        // Protect SiftSync's own settings directory
+        // Protect SiftSync's own settings directory (exact, descendant, or ancestor such as AppData)
         var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         if (!string.IsNullOrWhiteSpace(appData) &&
-            TryNormalizeFullPath(Path.Combine(appData, "SiftSync"), out var selfConfigDir, out _))
+            IsPathBlockedByProtectedEntry(
+                normalized,
+                Path.Combine(appData, "SiftSync"),
+                "SiftSync 自身の設定保存フォルダ",
+                targetLabel,
+                blockDescendants: true,
+                blockAncestors: true,
+                out reason))
         {
-            if (string.Equals(normalized, selfConfigDir, StringComparison.OrdinalIgnoreCase) ||
-                IsSubPathOf(normalized, selfConfigDir))
+            return true;
+        }
+
+        // Protect SiftSync's own installation/binary directory to prevent DLL hijacking / self-overwrite
+        var appBaseDir = AppContext.BaseDirectory;
+        if (!string.IsNullOrWhiteSpace(appBaseDir))
+        {
+            var isDevBinOutput = appBaseDir.Contains(@"\bin\Debug\", StringComparison.OrdinalIgnoreCase) ||
+                                 appBaseDir.Contains(@"\bin\Release\", StringComparison.OrdinalIgnoreCase);
+            if (IsPathBlockedByProtectedEntry(
+                normalized,
+                appBaseDir,
+                "SiftSync 実行ファイルフォルダ",
+                targetLabel,
+                blockDescendants: true,
+                blockAncestors: !isDevBinOutput,
+                out reason))
             {
-                reason = $"安全のため SiftSync 自身の設定保存フォルダは{targetLabel}に指定できません。";
                 return true;
             }
         }
 
-        // Protect sensitive credential folders under UserProfile (.ssh, .aws, .gnupg, .kube, .azure)
-        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!string.IsNullOrWhiteSpace(userProfile))
+        // Protect LocalAppData\Microsoft\WindowsApps (in user PATH -> CLI binary hijacking risk)
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData) &&
+            IsPathBlockedByProtectedEntry(
+                normalized,
+                Path.Combine(localAppData, "Microsoft", "WindowsApps"),
+                "WindowsApps フォルダ（PATH実行領域）",
+                targetLabel,
+                blockDescendants: true,
+                blockAncestors: true,
+                out reason))
         {
-            string[] sensitiveDotDirs = [".ssh", ".aws", ".gnupg", ".kube", ".azure"];
-            foreach (var dotDir in sensitiveDotDirs)
+            return true;
+        }
+
+        // Protect PowerShell profile directories under MyDocuments (auto-executed on shell start)
+        var myDocuments = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (!string.IsNullOrWhiteSpace(myDocuments))
+        {
+            string[] psProfileDirs = ["PowerShell", "WindowsPowerShell"];
+            foreach (var psDir in psProfileDirs)
             {
-                if (TryNormalizeFullPath(Path.Combine(userProfile, dotDir), out var sensitivePath, out _) &&
-                    (string.Equals(normalized, sensitivePath, StringComparison.OrdinalIgnoreCase) ||
-                     IsSubPathOf(normalized, sensitivePath)))
+                if (IsPathBlockedByProtectedEntry(
+                    normalized,
+                    Path.Combine(myDocuments, psDir),
+                    $"PowerShell プロファイルフォルダ（{psDir}）",
+                    targetLabel,
+                    blockDescendants: true,
+                    blockAncestors: true,
+                    out reason))
                 {
-                    reason = $"安全のため認証情報フォルダ（{dotDir}）は{targetLabel}に指定できません。";
                     return true;
                 }
             }
+        }
+
+        // Protect sensitive credential folders under UserProfile
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string[] sensitiveDotDirs =
+            [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".kube",
+                ".azure",
+                ".docker",
+                Path.Combine(".config", "gcloud"),
+                Path.Combine(".config", "gh")
+            ];
+            foreach (var dotDir in sensitiveDotDirs)
+            {
+                if (IsPathBlockedByProtectedEntry(
+                    normalized,
+                    Path.Combine(userProfile, dotDir),
+                    $"認証情報フォルダ（{dotDir}）",
+                    targetLabel,
+                    blockDescendants: true,
+                    blockAncestors: true,
+                    out reason))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPathBlockedByProtectedEntry(
+        string normalizedCandidate,
+        string rawProtectedPath,
+        string label,
+        string targetLabel,
+        bool blockDescendants,
+        bool blockAncestors,
+        out string? reason)
+    {
+        reason = null;
+        if (string.IsNullOrWhiteSpace(rawProtectedPath))
+        {
+            return false;
+        }
+
+        if (!TryNormalizeFullPath(rawProtectedPath, out var normProtected, out _))
+        {
+            return false;
+        }
+
+        if (MatchesProtectedRule(normalizedCandidate, normProtected, label, targetLabel, blockDescendants, blockAncestors, out reason))
+        {
+            return true;
+        }
+
+        // Also check against canonical real path of the protected directory (handles redirected/junctioned special folders)
+        if ((Directory.Exists(normProtected) || File.Exists(normProtected)) &&
+            TryResolveRealPath(normProtected, out var realProtected) &&
+            !string.Equals(realProtected, normProtected, StringComparison.OrdinalIgnoreCase))
+        {
+            if (MatchesProtectedRule(normalizedCandidate, realProtected, label, targetLabel, blockDescendants, blockAncestors, out reason))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesProtectedRule(
+        string normalizedCandidate,
+        string protectedPath,
+        string label,
+        string targetLabel,
+        bool blockDescendants,
+        bool blockAncestors,
+        out string? reason)
+    {
+        reason = null;
+
+        if (string.Equals(normalizedCandidate, protectedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = $"安全のため「{label}」は{targetLabel}に指定できません。専用のサブフォルダを指定してください。";
+            return true;
+        }
+
+        if (blockDescendants && IsSubPathOf(normalizedCandidate, protectedPath))
+        {
+            reason = $"安全のため「{label}」配下は{targetLabel}に指定できません。";
+            return true;
+        }
+
+        if (blockAncestors && IsSubPathOf(protectedPath, normalizedCandidate))
+        {
+            reason = $"安全のため「{label}」を内包する上位フォルダは{targetLabel}に指定できません。専用のサブフォルダを指定してください。";
+            return true;
         }
 
         return false;
@@ -416,8 +549,10 @@ public static class PathNormalizer
     }
 
     /// <summary>
-    /// Resolves the final real target path of an existing directory (or of its deepest existing ancestor
-    /// combined with the remaining non-existent tail) so symlink/junction aliases can be compared reliably.
+    /// Resolves the final canonical local path of an existing file/directory (or of its deepest
+    /// existing ancestor combined with the remaining non-existent tail). On Windows this uses
+    /// GetFinalPathNameByHandleW to resolve ALL ancestor/leaf symlinks and junctions, expand
+    /// 8.3 short filenames, and resolve subst drives / mount points. Fails closed on UNC targets.
     /// </summary>
     public static bool TryResolveRealPath(string fullPath, out string resolvedPath)
     {
@@ -453,21 +588,39 @@ public static class PathNormalizer
         var baseResolved = current;
         try
         {
-            if (Directory.Exists(current))
+            if (Directory.Exists(current) || File.Exists(current))
             {
-                var target = new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true);
-                if (target is not null && TryNormalizeFullPath(target.FullName, out var normTarget, out _))
+                if (OperatingSystem.IsWindows())
                 {
-                    baseResolved = normTarget;
+                    // Atomically resolves ancestor symlinks, junctions, 8.3 short names, and subst drives;
+                    // fails closed if the resolved target is UNC (\\?\UNC\...) or a non-local volume.
+                    if (!NativeFileSafety.TryGetFinalLocalPath(current, out baseResolved))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    FileSystemInfo? target = Directory.Exists(current)
+                        ? new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true)
+                        : new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+
+                    if (target is not null)
+                    {
+                        // Fail closed if symlink resolves to an unsafe/non-local path
+                        if (!TryNormalizeFullPath(target.FullName, out var normTarget, out _))
+                        {
+                            return false;
+                        }
+
+                        baseResolved = normTarget;
+                    }
                 }
             }
-            else if (File.Exists(current))
+            else if (OperatingSystem.IsWindows() && string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
             {
-                var target = new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
-                if (target is not null && TryNormalizeFullPath(target.FullName, out var normTarget, out _))
-                {
-                    baseResolved = normTarget;
-                }
+                // Even if drive root is inaccessible/non-existent, fail closed
+                return false;
             }
         }
         catch

@@ -858,6 +858,296 @@ await RunTest("Security: ReverseSync blocks exclusion rules, nested .gitignore, 
     }
 });
 
+await RunTest("Security: ancestor-of-protected-folder bypass, AppBaseDir, WindowsApps, PowerShell, and 8.3 short paths are blocked", () =>
+{
+    var tempSrc = CreateTempDir("sec-anc-src");
+    try
+    {
+        var engine = new SyncEngine();
+
+        var appDataRoaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(appDataRoaming))
+        {
+            // Parent of Roaming/Local (C:\Users\<user>\AppData) MUST be blocked
+            var appDataParent = Path.GetDirectoryName(appDataRoaming);
+            if (!string.IsNullOrWhiteSpace(appDataParent))
+            {
+                var check = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = appDataParent });
+                Assert(check.IsBlocked, $"AppData parent ({appDataParent}) MUST be blocked");
+            }
+
+            // Ancestor of Startup (AppData\Roaming\Microsoft\Windows) MUST be blocked
+            var msWindowsDir = Path.Combine(appDataRoaming, "Microsoft", "Windows");
+            var msWinCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = msWindowsDir });
+            Assert(msWinCheck.IsBlocked, $"Ancestor of Startup ({msWindowsDir}) MUST be blocked");
+        }
+
+        // Ancestor of UserProfile (C:\Users) MUST be blocked
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var usersParent = !string.IsNullOrWhiteSpace(userProfile) ? Path.GetDirectoryName(userProfile) : null;
+        if (!string.IsNullOrWhiteSpace(usersParent))
+        {
+            var usersCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = usersParent });
+            Assert(usersCheck.IsBlocked, $"Users parent ({usersParent}) MUST be blocked");
+        }
+
+        // AppContext.BaseDirectory (SiftSync binary folder) MUST be blocked
+        var appDirCheck = engine.ValidatePaths(new SyncProfile { SourcePath = tempSrc, DestinationPath = AppContext.BaseDirectory });
+        Assert(appDirCheck.IsBlocked, "AppContext.BaseDirectory MUST be blocked");
+
+        // WindowsApps (in PATH) MUST be blocked
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            var winAppsCheck = engine.ValidatePaths(new SyncProfile
+            {
+                SourcePath = tempSrc,
+                DestinationPath = Path.Combine(localAppData, "Microsoft", "WindowsApps")
+            });
+            Assert(winAppsCheck.IsBlocked, "WindowsApps MUST be blocked");
+        }
+
+        // PowerShell profile dir MUST be blocked
+        var myDocs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (!string.IsNullOrWhiteSpace(myDocs))
+        {
+            var psCheck = engine.ValidatePaths(new SyncProfile
+            {
+                SourcePath = tempSrc,
+                DestinationPath = Path.Combine(myDocs, "PowerShell")
+            });
+            Assert(psCheck.IsBlocked, "Documents\\PowerShell MUST be blocked");
+        }
+
+        // 8.3 short path for Program Files (C:\PROGRA~1) MUST resolve and be blocked if it exists
+        if (Directory.Exists(@"C:\PROGRA~1"))
+        {
+            var sfnCheck = engine.ValidatePaths(new SyncProfile
+            {
+                SourcePath = tempSrc,
+                DestinationPath = @"C:\PROGRA~1\TestOut"
+            });
+            Assert(sfnCheck.IsBlocked, @"8.3 short path C:\PROGRA~1\TestOut MUST be blocked");
+        }
+    }
+    finally
+    {
+        CleanupDir(tempSrc);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Security: .gitignore fail-closed on oversized/rule-overflow files and supports [..] char classes & escapes", async () =>
+{
+    var root = CreateTempDir("gi-hard");
+    try
+    {
+        // 1. Character classes & escaped leading specials
+        var src = Path.Combine(root, "src");
+        var dst = Path.Combine(root, "dst");
+        Directory.CreateDirectory(src);
+        File.WriteAllText(Path.Combine(src, ".gitignore"), "secret[0-9].json\n.env.[a-z]*\n\\!important.txt\n\\#hash.txt\n");
+        var matcher = new ExclusionMatcher([], src, respectGitIgnore: true);
+        Assert(!matcher.HasLoadError, "Valid .gitignore should not have load error");
+        Assert(matcher.IsExcluded("secret7.json", false, out _), "secret[0-9].json must exclude secret7.json");
+        Assert(!matcher.IsExcluded("secretX.json", false, out _), "secret[0-9].json must not exclude secretX.json");
+        Assert(matcher.IsExcluded(".env.prod", false, out _), ".env.[a-z]* must exclude .env.prod");
+        Assert(matcher.IsExcluded("!important.txt", false, out _), @"\!important.txt must exclude !important.txt");
+        Assert(matcher.IsExcluded("#hash.txt", false, out _), @"\#hash.txt must exclude #hash.txt");
+
+        // 2. Oversized root .gitignore (> 512 KB) MUST fail closed and block sync
+        var bigSrc = Path.Combine(root, "big-src");
+        var bigDst = Path.Combine(root, "big-dst");
+        Directory.CreateDirectory(bigSrc);
+        File.WriteAllText(Path.Combine(bigSrc, ".gitignore"), new string('#', 600 * 1024));
+        File.WriteAllText(Path.Combine(bigSrc, "App.cs"), "class App {}");
+
+        var bigProfile = new SyncProfile { SourcePath = bigSrc, DestinationPath = bigDst, RespectGitIgnore = true };
+        SelectionResolver.SetSelection(bigProfile, ".", true);
+        var engine = new SyncEngine();
+        var bigRes = await engine.SynchronizeAsync(bigProfile);
+        Assert(bigRes.BlockedBySafetyCheck, "Oversized .gitignore MUST fail closed and block sync");
+        Assert(bigRes.CopiedCount == 0 && !File.Exists(Path.Combine(bigDst, "App.cs")), "No file may copy when .gitignore fails to load");
+
+        // 3. Subdirectory oversized .gitignore MUST fail closed for that subdirectory only
+        var subSrc = Path.Combine(root, "sub-src");
+        var subDst = Path.Combine(root, "sub-dst");
+        Directory.CreateDirectory(Path.Combine(subSrc, "bad-sub"));
+        File.WriteAllText(Path.Combine(subSrc, "Good.cs"), "class Good {}");
+        File.WriteAllText(Path.Combine(subSrc, "bad-sub", ".gitignore"), new string('#', 600 * 1024));
+        File.WriteAllText(Path.Combine(subSrc, "bad-sub", "Leak.txt"), "SHOULD_NOT_COPY");
+
+        var subProfile = new SyncProfile { SourcePath = subSrc, DestinationPath = subDst, RespectGitIgnore = true };
+        SelectionResolver.SetSelection(subProfile, ".", true);
+        var subRes = await engine.SynchronizeAsync(subProfile);
+        Assert(File.Exists(Path.Combine(subDst, "Good.cs")), "Unaffected root file should still sync");
+        Assert(!File.Exists(Path.Combine(subDst, "bad-sub", "Leak.txt")), "Subdir with unreadable/oversized .gitignore MUST NOT sync");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("Security: ReverseSync TOCTOU hash verification & high-risk file default-unchecked guard", async () =>
+{
+    var root = CreateTempDir("rev-toctou");
+    try
+    {
+        var src = Path.Combine(root, "src");
+        var dst = Path.Combine(root, "dst");
+        Directory.CreateDirectory(src);
+        File.WriteAllText(Path.Combine(src, "App.cs"), "original");
+
+        var profile = new SyncProfile { SourcePath = src, DestinationPath = dst, UseContentHashCheck = true };
+        SelectionResolver.SetSelection(profile, ".", true);
+
+        var engine = new SyncEngine();
+        await engine.SynchronizeAsync(profile);
+
+        // Destination modifies App.cs and adds high-risk .gitignore and deploy.ps1
+        await Task.Delay(50);
+        File.WriteAllText(Path.Combine(dst, "App.cs"), "reviewed-version");
+        File.WriteAllText(Path.Combine(dst, ".gitignore"), "# tampered");
+        File.WriteAllText(Path.Combine(dst, "deploy.ps1"), "Write-Host hi");
+
+        var plan = engine.PlanReverseSync(profile);
+        var appCand = plan.Candidates.Single(c => c.RelativePath == "App.cs");
+        var giCand = plan.Candidates.Single(c => c.RelativePath == ".gitignore");
+        var psCand = plan.Candidates.Single(c => c.RelativePath == "deploy.ps1");
+
+        Assert(!string.IsNullOrEmpty(appCand.DestinationSha256), "Plan must populate DestinationSha256");
+        Assert(giCand.IsHighRiskFile && !giCand.DefaultSelected, ".gitignore must be flagged high-risk and unchecked by default");
+        Assert(psCand.IsHighRiskFile && !psCand.DefaultSelected, ".ps1 must be flagged high-risk and unchecked by default");
+        Assert(!appCand.IsHighRiskFile && appCand.DefaultSelected, "Normal App.cs should remain default selected");
+
+        // Attacker mutates dst/App.cs AFTER preview but BEFORE ApplyReverseSyncAsync!
+        File.WriteAllText(Path.Combine(dst, "App.cs"), "TAMPERED-AFTER-PREVIEW");
+
+        var approved = new List<ReverseSyncApprovedItem>
+        {
+            new(appCand.RelativePath, appCand.DestinationSha256, appCand.SourceSha256, appCand.Kind)
+        };
+        var revRes = await engine.ApplyReverseSyncAsync(profile, approved);
+        Assert(revRes.CopiedCount == 0 && revRes.SkippedCount == 1,
+            $"Tampered file after preview MUST be skipped, got copied={revRes.CopiedCount}, skipped={revRes.SkippedCount}");
+        Assert(File.ReadAllText(Path.Combine(src, "App.cs")) == "original",
+            "Source App.cs MUST remain untouched when destination mutated after preview");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("Security: NTFS hard links are excluded and blocked in forward & reverse sync", async () =>
+{
+    var root = CreateTempDir("hardlink");
+    try
+    {
+        var src = Path.Combine(root, "src");
+        var dst = Path.Combine(root, "dst");
+        var outside = Path.Combine(root, "outside-secret.txt");
+        Directory.CreateDirectory(src);
+        Directory.CreateDirectory(dst);
+        File.WriteAllText(outside, "OUTSIDE_TOP_SECRET");
+        File.WriteAllText(Path.Combine(src, "Normal.cs"), "class Normal {}");
+
+        static bool TryCreateHardLink(string linkPath, string targetPath)
+        {
+            try
+            {
+                if (NativeTestHelpers.CreateHardLinkW(linkPath, targetPath, IntPtr.Zero) && File.Exists(linkPath))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Ignore if restricted
+            }
+
+            return false;
+        }
+
+        var hardLinkInSrc = Path.Combine(src, "LinkedSecret.cs");
+        if (!TryCreateHardLink(hardLinkInSrc, outside))
+        {
+            Console.WriteLine("  [INFO] Skipping hard-link test: hard-link creation is restricted in this environment.");
+            return;
+        }
+
+        var profile = new SyncProfile { SourcePath = src, DestinationPath = dst };
+        SelectionResolver.SetSelection(profile, ".", true);
+        var engine = new SyncEngine();
+
+        var fwd = await engine.SynchronizeAsync(profile);
+        Assert(fwd.CopiedCount == 1 && fwd.ErrorCount == 0, $"Only Normal.cs should copy, got {fwd.CopiedCount}");
+        Assert(!File.Exists(Path.Combine(dst, "LinkedSecret.cs")), "Hard-linked file MUST NOT be synced to destination");
+
+        // Also test hard link planted in destination for reverse sync
+        var hardLinkInDst = Path.Combine(dst, "PulledSecret.cs");
+        Assert(TryCreateHardLink(hardLinkInDst, outside), "Failed to create destination hard link");
+
+        var revPlan = engine.PlanReverseSync(profile);
+        Assert(!revPlan.Candidates.Any(c => c.RelativePath == "PulledSecret.cs"),
+            "Hard-linked file in destination MUST NOT appear as a reverse sync candidate");
+        Assert(revPlan.SkippedItems.Any(s => s.RelativePath == "PulledSecret.cs"),
+            "Hard-linked file in destination MUST be reported as skipped");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
+await RunTest("Security: engine-level cross-profile destination overlap guard, ProfileStore pattern sanitization, and default .vscode exclusion", () =>
+{
+    var root = CreateTempDir("cross-prof");
+    try
+    {
+        var srcA = Path.Combine(root, "srcA");
+        var srcB = Path.Combine(root, "srcB");
+        var dstShared = Path.Combine(root, "shared-dst");
+        Directory.CreateDirectory(srcA);
+        Directory.CreateDirectory(srcB);
+
+        var pA = new SyncProfile { Name = "A", SourcePath = srcA, DestinationPath = dstShared };
+        var pB = new SyncProfile { Name = "B", SourcePath = srcB, DestinationPath = Path.Combine(dstShared, "nested") };
+
+        var engine = new SyncEngine();
+        var overlapCheck = engine.ValidatePaths(pB, [pA]);
+        Assert(overlapCheck.IsBlocked, "Nested destination overlapping another profile MUST be blocked at engine level");
+
+        // Default exclusions include .vscode and appsettings.Development.json
+        var matcher = new ExclusionMatcher(SyncProfile.CreateDefaultExcludePatterns());
+        Assert(matcher.IsExcluded(".vscode/tasks.json", false, out _), ".vscode must be excluded by default");
+        Assert(matcher.IsExcluded("src/appsettings.Development.json", false, out _), "appsettings.Development.json must be excluded");
+        Assert(matcher.IsExcluded("nuget.config", false, out _), "nuget.config must be excluded");
+
+        // ProfileStore.Sanitize strips invalid patterns (# comment, multiline)
+        var settingsPath = Path.Combine(root, "settings.json");
+        var store = new ProfileStore(settingsPath);
+        File.WriteAllText(settingsPath, """{"Profiles":[{"Name":"P","ExcludePatterns":[".env","# comment","line1\nline2","///","*.key"]}]}""");
+        var loaded = store.Load();
+        Assert(loaded.Profiles[0].ExcludePatterns.SequenceEqual([".env", "*.key"]),
+            $"Invalid patterns must be stripped on Load, got: {string.Join(", ", loaded.Profiles[0].ExcludePatterns)}");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+
+    return Task.CompletedTask;
+});
+
 Console.WriteLine();
 Console.WriteLine($"Total: {passed + failed}, Passed: {passed}, Failed: {failed}");
 return failed == 0 ? 0 : 1;
+
+internal static class NativeTestHelpers
+{
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    public static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+}

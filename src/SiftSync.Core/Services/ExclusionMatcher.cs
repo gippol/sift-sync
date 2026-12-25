@@ -6,14 +6,26 @@ namespace SiftSync.Core.Services;
 public sealed class ExclusionMatcher
 {
     public const int MaxPatternLength = 512;
+    public const int MaxRulesPerScope = 2000;
     private const long MaxGitIgnoreFileBytes = 512 * 1024;
-    private const int MaxRulesPerScope = 2000;
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
 
     private readonly string? _hardExcludedRelativeSubpath;
     private readonly bool _respectGitIgnore;
     private readonly List<CompiledRule> _userRules;
     private readonly List<GitIgnoreScope> _gitIgnoreScopes;
+
+    /// <summary>
+    /// True when a .gitignore file or user exclusion list could not be loaded safely
+    /// (e.g. locked, oversized, symlinked, hardlinked, or exceeding rule cap).
+    /// Callers MUST fail closed when this is true.
+    /// </summary>
+    public bool HasLoadError { get; }
+
+    /// <summary>
+    /// Human-readable reason when <see cref="HasLoadError"/> is true.
+    /// </summary>
+    public string? LoadErrorMessage { get; }
 
     private sealed record CompiledRule(
         string DisplayLabel,
@@ -47,8 +59,13 @@ public sealed class ExclusionMatcher
 
         if (respectGitIgnore && !string.IsNullOrWhiteSpace(sourceRootPath))
         {
-            var rootScope = TryLoadGitIgnoreScope(sourceRootPath, baseRelativePath: string.Empty);
-            if (rootScope is not null)
+            var rootScope = TryLoadGitIgnoreScope(sourceRootPath, baseRelativePath: string.Empty, out var gitError);
+            if (gitError is not null)
+            {
+                HasLoadError = true;
+                LoadErrorMessage = gitError;
+            }
+            else if (rootScope is not null)
             {
                 _gitIgnoreScopes.Add(rootScope);
             }
@@ -56,12 +73,15 @@ public sealed class ExclusionMatcher
 
         foreach (var raw in patterns)
         {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+
             if (_userRules.Count >= MaxRulesPerScope)
             {
+                HasLoadError = true;
+                LoadErrorMessage ??= $"ユーザー除外ルール数が上限（{MaxRulesPerScope}件）を超えているため、安全のため同期をブロックしました。";
                 break;
             }
 
-            if (string.IsNullOrWhiteSpace(raw)) continue;
             AddPattern(_userRules, raw, raw.Trim());
         }
     }
@@ -70,17 +90,23 @@ public sealed class ExclusionMatcher
         string? hardExcludedRelativeSubpath,
         bool respectGitIgnore,
         List<CompiledRule> userRules,
-        List<GitIgnoreScope> gitIgnoreScopes)
+        List<GitIgnoreScope> gitIgnoreScopes,
+        bool hasLoadError = false,
+        string? loadErrorMessage = null)
     {
         _hardExcludedRelativeSubpath = hardExcludedRelativeSubpath;
         _respectGitIgnore = respectGitIgnore;
         _userRules = userRules;
         _gitIgnoreScopes = gitIgnoreScopes;
+        HasLoadError = hasLoadError;
+        LoadErrorMessage = loadErrorMessage;
     }
 
     /// <summary>
     /// Creates a child matcher incorporating a subdirectory's .gitignore file (if present and safe),
     /// while preserving all parent scopes, user exclusion rules, and the un-overridable nested destination lock.
+    /// Returns a fail-closed matcher with <see cref="HasLoadError"/>=true if a subdirectory .gitignore
+    /// exists but cannot be safely loaded.
     /// </summary>
     public ExclusionMatcher CreateChildScope(string directoryFullPath, string directoryRelativePath)
     {
@@ -95,7 +121,18 @@ public sealed class ExclusionMatcher
             return this;
         }
 
-        var childScope = TryLoadGitIgnoreScope(directoryFullPath, normalizedBase);
+        var childScope = TryLoadGitIgnoreScope(directoryFullPath, normalizedBase, out var gitError);
+        if (gitError is not null)
+        {
+            return new ExclusionMatcher(
+                _hardExcludedRelativeSubpath,
+                _respectGitIgnore,
+                _userRules,
+                _gitIgnoreScopes,
+                hasLoadError: true,
+                loadErrorMessage: gitError);
+        }
+
         if (childScope is null)
         {
             return this;
@@ -109,7 +146,9 @@ public sealed class ExclusionMatcher
             _hardExcludedRelativeSubpath,
             _respectGitIgnore,
             _userRules,
-            combinedScopes);
+            combinedScopes,
+            HasLoadError,
+            LoadErrorMessage);
     }
 
     public static bool ValidateUserPattern(string? rawPattern, out string? error)
@@ -151,41 +190,79 @@ public sealed class ExclusionMatcher
         return true;
     }
 
-    private static GitIgnoreScope? TryLoadGitIgnoreScope(string dirFullPath, string baseRelativePath)
+    private static GitIgnoreScope? TryLoadGitIgnoreScope(
+        string dirFullPath,
+        string baseRelativePath,
+        out string? errorMessage)
     {
+        errorMessage = null;
         var gitIgnorePath = Path.Combine(dirFullPath, ".gitignore");
         if (!File.Exists(gitIgnorePath))
         {
             return null;
         }
 
+        var labelPrefix = string.IsNullOrEmpty(baseRelativePath)
+            ? ".gitignore"
+            : $"{baseRelativePath}/.gitignore";
+
         try
         {
-            // Guard against symlinked .gitignore pointing outside repo and DoS from huge files
-            var info = new FileInfo(gitIgnorePath);
-            if ((info.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                (info.Attributes & FileAttributes.Directory) != 0 ||
-                info.Length > MaxGitIgnoreFileBytes)
+            // Fast check before opening
+            var attrs = File.GetAttributes(gitIgnorePath);
+            if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
             {
+                errorMessage = $"{labelPrefix} がシンボリックリンクまたは特殊ファイルのため、安全のため読み取りをブロックしました。";
                 return null;
             }
 
-            var rules = new List<CompiledRule>();
-            var labelPrefix = string.IsNullOrEmpty(baseRelativePath)
-                ? ".gitignore"
-                : $"{baseRelativePath}/.gitignore";
-
-            foreach (var line in File.ReadLines(gitIgnorePath))
+            string? canonicalDir = null;
+            if (PathNormalizer.TryResolveRealPath(dirFullPath, out var resolvedDir))
             {
-                if (rules.Count >= MaxRulesPerScope)
-                {
-                    break;
-                }
+                canonicalDir = resolvedDir;
+            }
 
+            // Open stream directly and verify opened handle (mitigates TOCTOU symlink/hardlink swaps)
+            using var stream = new FileStream(
+                gitIgnorePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                bufferSize: 16384);
+
+            NativeFileSafety.VerifySafeReadHandle(stream.SafeFileHandle, canonicalDir, labelPrefix);
+
+            // Bounded stream read (fail-closed if file exceeds MaxGitIgnoreFileBytes)
+            using var ms = new MemoryStream();
+            var buffer = new byte[16384];
+            long totalRead = 0;
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                totalRead += bytesRead;
+                if (totalRead > MaxGitIgnoreFileBytes)
+                {
+                    errorMessage = $"{labelPrefix} のサイズが上限（{MaxGitIgnoreFileBytes / 1024} KB）を超えているため、誤同期防止のためブロックしました。";
+                    return null;
+                }
+                ms.Write(buffer, 0, bytesRead);
+            }
+
+            ms.Position = 0;
+            var rules = new List<CompiledRule>();
+            using var reader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            while (reader.ReadLine() is { } line)
+            {
                 var trimmed = line.Trim();
                 if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#'))
                 {
                     continue;
+                }
+
+                if (rules.Count >= MaxRulesPerScope)
+                {
+                    errorMessage = $"{labelPrefix} のルール数が上限（{MaxRulesPerScope}件）を超えているため、誤同期防止のためブロックしました。";
+                    return null;
                 }
 
                 AddPattern(rules, trimmed, $"{labelPrefix}: {trimmed}");
@@ -193,9 +270,10 @@ public sealed class ExclusionMatcher
 
             return rules.Count > 0 ? new GitIgnoreScope(baseRelativePath, rules) : null;
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore unreadable .gitignore
+            // Fail-closed: never silently drop .gitignore rules on transient locks or read errors
+            errorMessage = $"{labelPrefix} の読み取りに失敗したため、誤同期防止のためブロックしました: {ex.Message}";
             return null;
         }
     }
@@ -217,6 +295,14 @@ public sealed class ExclusionMatcher
             {
                 return;
             }
+        }
+
+        // Preserve gitignore leading escape for literal '#' or '!' (e.g. "\#temp", "\!important")
+        var escapedLeadingSpecial = pattern.StartsWith(@"\#", StringComparison.Ordinal) ||
+                                    pattern.StartsWith(@"\!", StringComparison.Ordinal);
+        if (escapedLeadingSpecial)
+        {
+            pattern = pattern[1..];
         }
 
         pattern = pattern.Replace('\\', '/');
@@ -252,6 +338,13 @@ public sealed class ExclusionMatcher
         if (string.IsNullOrEmpty(normalized) || normalized == ".")
         {
             return false;
+        }
+
+        // Fail-closed: if .gitignore or rule loading failed, never allow files through silently
+        if (HasLoadError)
+        {
+            matchedRule = LoadErrorMessage ?? "除外ルールの読み込みエラー（フェイルクローズ保護）";
+            return true;
         }
 
         // 1. Un-overridable hard lock: nested destination directory can NEVER be un-excluded
@@ -448,7 +541,22 @@ public sealed class ExclusionMatcher
     {
         // Collapse excessive wildcards and use linear-time NonBacktracking engine to eliminate ReDoS
         var sanitized = CollapseExcessiveWildcards(glob);
+        var regexPattern = BuildGlobRegexPattern(sanitized, matchFullPath, allowCharClasses: true);
 
+        try
+        {
+            return new Regex(regexPattern, RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
+        }
+        catch (ArgumentException)
+        {
+            // Fallback for malformed character ranges (e.g. [z-a]): treat brackets literally
+            var safePattern = BuildGlobRegexPattern(sanitized, matchFullPath, allowCharClasses: false);
+            return new Regex(safePattern, RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
+        }
+    }
+
+    private static string BuildGlobRegexPattern(string sanitized, bool matchFullPath, bool allowCharClasses)
+    {
         var sb = new StringBuilder();
         sb.Append('^');
 
@@ -479,6 +587,19 @@ public sealed class ExclusionMatcher
             {
                 sb.Append("[^/]");
             }
+            else if (allowCharClasses && c == '[')
+            {
+                var closeIdx = FindClosingBracket(sanitized, i);
+                if (closeIdx > i + 1)
+                {
+                    AppendGlobCharClass(sb, sanitized.AsSpan(i + 1, closeIdx - i - 1));
+                    i = closeIdx;
+                }
+                else
+                {
+                    sb.Append(@"\[");
+                }
+            }
             else
             {
                 sb.Append(Regex.Escape(c.ToString()));
@@ -486,7 +607,73 @@ public sealed class ExclusionMatcher
         }
 
         sb.Append('$');
-        return new Regex(sb.ToString(), RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
+        return sb.ToString();
+    }
+
+    private static int FindClosingBracket(string pattern, int openIndex)
+    {
+        var start = openIndex + 1;
+        if (start < pattern.Length && (pattern[start] == '!' || pattern[start] == '^'))
+        {
+            start++;
+        }
+
+        // First character after '[' or '[!' may be ']' literally
+        if (start < pattern.Length && pattern[start] == ']')
+        {
+            start++;
+        }
+
+        for (var j = start; j < pattern.Length; j++)
+        {
+            if (pattern[j] == '/')
+            {
+                return -1;
+            }
+            if (pattern[j] == ']')
+            {
+                return j;
+            }
+        }
+
+        return -1;
+    }
+
+    private static void AppendGlobCharClass(StringBuilder sb, ReadOnlySpan<char> content)
+    {
+        var negated = content.Length > 0 && (content[0] == '!' || content[0] == '^');
+        var body = negated ? content[1..] : content;
+        if (body.IsEmpty)
+        {
+            sb.Append(@"\[");
+            return;
+        }
+
+        sb.Append('[');
+        if (negated)
+        {
+            // Never allow negated gitignore character classes to match '/'
+            sb.Append("^/");
+        }
+
+        for (var k = 0; k < body.Length; k++)
+        {
+            var ch = body[k];
+            if (ch == '\\' || ch == '[' || ch == ']')
+            {
+                sb.Append('\\').Append(ch);
+            }
+            else if (ch == '^' && !negated && k == 0)
+            {
+                sb.Append(@"\^");
+            }
+            else
+            {
+                sb.Append(ch);
+            }
+        }
+
+        sb.Append(']');
     }
 
     private static string CollapseExcessiveWildcards(string glob)

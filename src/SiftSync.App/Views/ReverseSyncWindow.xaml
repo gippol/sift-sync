@@ -118,7 +118,7 @@
                 Padding="8,5"
                 Margin="0,0,0,8"
                 Visibility="Collapsed">
-            <TextBlock Text="注意: 「同期元が新しい」ファイルは、同期元側の新しい変更を誤って上書きしないよう初期状態でチェックを外しています。必要な場合のみチェックを入れてください。"
+            <TextBlock Text="注意: 「同期元が新しい」ファイルや「要注意ファイル」（.gitignore・スクリプト・実行ファイル等）は、誤上書きや意図しない設定変更を防ぐため初期状態でチェックを外しています。内容を確認のうえ必要な場合のみチェックを入れてください。"
                        Foreground="{StaticResource Win98TextBrush}"
                        TextWrapping="Wrap" />
         </Border>

@@ -12,6 +12,8 @@
     <Version>1.0.0</Version>
     <Product>SiftSync</Product>
     <Description>Selective one-way folder sync manager</Description>
+    <Deterministic>true</Deterministic>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
   </PropertyGroup>
 
   <ItemGroup>

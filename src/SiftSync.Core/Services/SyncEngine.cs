@@ -10,13 +10,20 @@ public sealed record PathValidationResult(
 
 public sealed class SyncEngine
 {
+    public const int MaxDirectoryDepth = 64;
     private const int CopyRetryCount = 3;
     private const int CopyRetryDelayMs = 150;
     private const int StreamBufferSize = 81920;
     private static readonly TimeSpan TimestampFallbackTolerance = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ExactTimestampTolerance = TimeSpan.FromMilliseconds(1);
 
-    public PathValidationResult ValidatePaths(SyncProfile profile)
+    private static readonly HashSet<string> HighRiskReverseSyncExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".wsh",
+        ".exe", ".dll", ".msi", ".msp", ".scr", ".com", ".pif", ".reg", ".lnk", ".hta"
+    };
+
+    public PathValidationResult ValidatePaths(SyncProfile profile, IEnumerable<SyncProfile>? otherProfiles = null)
     {
         var warnings = new List<string>();
 
@@ -57,11 +64,11 @@ public sealed class SyncEngine
             return new PathValidationResult(true, warnings, null);
         }
 
-        // Resolve real paths (following any symlink on source) to prevent alias-based self-overwrite or recursion
+        // Resolve canonical real paths (expands 8.3 short names, subst drives, ancestor & leaf symlinks; fails closed on UNC)
         if (!PathNormalizer.TryResolveRealPath(sourceFull, out var realSource) ||
             !PathNormalizer.TryResolveRealPath(destFull, out var realDest))
         {
-            warnings.Add("フォルダの実体パスの検証に失敗しました。アクセス権限を確認してください。");
+            warnings.Add("フォルダの実体パスの検証に失敗しました（UNCリンク先やアクセス権限を確認してください）。");
             return new PathValidationResult(true, warnings, null);
         }
 
@@ -83,6 +90,33 @@ public sealed class SyncEngine
             return new PathValidationResult(true, warnings, null);
         }
 
+        // Engine-level cross-profile destination overlap guard (prevents settings.json tampering or alias collisions)
+        if (otherProfiles is not null)
+        {
+            foreach (var other in otherProfiles)
+            {
+                if (other is null || other.Id == profile.Id) continue;
+                if (!PathNormalizer.TryNormalizeFullPath(other.DestinationPath, out var otherDest, out _)) continue;
+                var hasOtherReal = PathNormalizer.TryResolveRealPath(otherDest, out var otherRealDest);
+
+                var overlapsNormalized =
+                    PathNormalizer.IsSamePath(destFull, otherDest) ||
+                    PathNormalizer.IsSubPathOf(destFull, otherDest) ||
+                    PathNormalizer.IsSubPathOf(otherDest, destFull);
+
+                var overlapsReal = hasOtherReal && (
+                    PathNormalizer.IsSamePath(realDest, otherRealDest) ||
+                    PathNormalizer.IsSubPathOf(realDest, otherRealDest) ||
+                    PathNormalizer.IsSubPathOf(otherRealDest, realDest));
+
+                if (overlapsNormalized || overlapsReal)
+                {
+                    warnings.Add($"別のプロファイル「{other.Name}」と同期先フォルダが重複または包含関係にあるため、誤削除防止のためブロックしました。");
+                    return new PathValidationResult(true, warnings, null);
+                }
+            }
+        }
+
         string? relDestInsideSource = null;
         if (PathNormalizer.IsSubPathOf(destFull, sourceFull))
         {
@@ -101,8 +135,11 @@ public sealed class SyncEngine
     }
 
     public ScanResult Scan(SyncProfile profile, CancellationToken ct = default)
+        => Scan(profile, otherProfiles: null, ct);
+
+    public ScanResult Scan(SyncProfile profile, IEnumerable<SyncProfile>? otherProfiles, CancellationToken ct = default)
     {
-        var validation = ValidatePaths(profile);
+        var validation = ValidatePaths(profile, otherProfiles);
         var summary = new SyncSummary
         {
             LastSyncedAt = profile.LastSyncedAt,
@@ -120,6 +157,13 @@ public sealed class SyncEngine
 
         var sourceRoot = PathNormalizer.NormalizeFullPath(profile.SourcePath);
         var destRoot = PathNormalizer.NormalizeFullPath(profile.DestinationPath);
+        if (!PathNormalizer.TryResolveRealPath(sourceRoot, out var realSourceRoot) ||
+            !PathNormalizer.TryResolveRealPath(destRoot, out var realDestRoot))
+        {
+            summary.HasBlockingSafetyError = true;
+            summary.SafetyWarnings.Add("フォルダの実体パスの検証に失敗しました。");
+            return result;
+        }
 
         var matcher = new ExclusionMatcher(
             profile.ExcludePatterns,
@@ -127,16 +171,26 @@ public sealed class SyncEngine
             profile.RespectGitIgnore,
             validation.RelativeDestinationInsideSource);
 
+        if (matcher.HasLoadError)
+        {
+            summary.HasBlockingSafetyError = true;
+            summary.SafetyWarnings.Add(matcher.LoadErrorMessage ?? "除外ルールの読み込みに失敗したため、安全のためスキャンをブロックしました。");
+            return result;
+        }
+
         var selectedRelativeFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var rootChildren = ScanDirectory(
             sourceRoot,
             sourceRoot,
+            realSourceRoot,
             destRoot,
+            realDestRoot,
             profile,
             matcher,
             selectedRelativeFiles,
             summary,
+            depth: 0,
             ct);
 
         result.RootNodes = rootChildren;
@@ -144,16 +198,22 @@ public sealed class SyncEngine
         // Detect orphan files in destination
         if (Directory.Exists(destRoot))
         {
-            ScanDestinationOrphans(destRoot, destRoot, selectedRelativeFiles, summary, ct);
+            ScanDestinationOrphans(destRoot, destRoot, selectedRelativeFiles, summary, depth: 0, ct);
         }
 
         return result;
     }
 
-    public async Task<SyncResult> SynchronizeAsync(SyncProfile profile, CancellationToken ct = default)
+    public Task<SyncResult> SynchronizeAsync(SyncProfile profile, CancellationToken ct = default)
+        => SynchronizeAsync(profile, otherProfiles: null, ct);
+
+    public async Task<SyncResult> SynchronizeAsync(
+        SyncProfile profile,
+        IEnumerable<SyncProfile>? otherProfiles,
+        CancellationToken ct = default)
     {
         var syncResult = new SyncResult();
-        var validation = ValidatePaths(profile);
+        var validation = ValidatePaths(profile, otherProfiles);
 
         if (validation.IsBlocked)
         {
@@ -169,7 +229,21 @@ public sealed class SyncEngine
             return syncResult;
         }
 
-        var scan = Scan(profile, ct);
+        var scan = Scan(profile, otherProfiles, ct);
+        if (scan.Summary.HasBlockingSafetyError)
+        {
+            syncResult.BlockedBySafetyCheck = true;
+            syncResult.SafetyErrorMessage = string.Join(" ", scan.Summary.SafetyWarnings);
+            syncResult.Logs.Add(new SyncLogEntry
+            {
+                ProfileId = profile.Id,
+                ProfileName = profile.Name,
+                Action = SyncLogAction.Error,
+                Message = syncResult.SafetyErrorMessage
+            });
+            return syncResult;
+        }
+
         var sourceRoot = PathNormalizer.NormalizeFullPath(profile.SourcePath);
         var destRoot = PathNormalizer.NormalizeFullPath(profile.DestinationPath);
 
@@ -196,6 +270,21 @@ public sealed class SyncEngine
             return syncResult;
         }
 
+        if (!PathNormalizer.TryResolveRealPath(sourceRoot, out var realSourceRoot) ||
+            !PathNormalizer.TryResolveRealPath(destRoot, out var realDestRoot))
+        {
+            syncResult.BlockedBySafetyCheck = true;
+            syncResult.SafetyErrorMessage = "同期フォルダの実体パスの検証に失敗したため同期をブロックしました。";
+            syncResult.Logs.Add(new SyncLogEntry
+            {
+                ProfileId = profile.Id,
+                ProfileName = profile.Name,
+                Action = SyncLogAction.Error,
+                Message = syncResult.SafetyErrorMessage
+            });
+            return syncResult;
+        }
+
         var filesToCopy = new List<FileTreeNode>();
         CollectFilesToCopy(scan.RootNodes, filesToCopy);
 
@@ -213,7 +302,14 @@ public sealed class SyncEngine
                 // Defense-in-depth: re-verify source containment, symlink absence, and destination containment
                 EnsureSafeCopyEndpoints(sourceRoot, fileNode.FullPath, destRoot, targetPath);
 
-                await CopyFileAtomicallyWithRetryAsync(sourceRoot, fileNode.FullPath, destRoot, targetPath, ct).ConfigureAwait(false);
+                await CopyFileAtomicallyWithRetryAsync(
+                    sourceRoot,
+                    realSourceRoot,
+                    fileNode.FullPath,
+                    destRoot,
+                    realDestRoot,
+                    targetPath,
+                    ct).ConfigureAwait(false);
                 syncResult.CopiedCount++;
                 syncResult.Logs.Add(new SyncLogEntry
                 {
@@ -258,7 +354,7 @@ public sealed class SyncEngine
                     }
 
                     EnsureSafeDestinationTarget(destRoot, targetPath, allowReparsePointFile: false);
-                    await DeleteFileWithRetryAsync(destRoot, targetPath, ct).ConfigureAwait(false);
+                    await DeleteFileWithRetryAsync(destRoot, realDestRoot, targetPath, ct).ConfigureAwait(false);
                     syncResult.DeletedCount++;
                     syncResult.Logs.Add(new SyncLogEntry
                     {
@@ -287,7 +383,7 @@ public sealed class SyncEngine
                 }
             }
 
-            PruneEmptyDirectories(destRoot, ct);
+            PruneEmptyDirectories(destRoot, depth: 0, ct);
         }
 
         syncResult.CompletedAt = DateTimeOffset.Now;
@@ -310,9 +406,9 @@ public sealed class SyncEngine
         return syncResult;
     }
 
-    public PathValidationResult ValidateReverseSyncPaths(SyncProfile profile)
+    public PathValidationResult ValidateReverseSyncPaths(SyncProfile profile, IEnumerable<SyncProfile>? otherProfiles = null)
     {
-        var baseValidation = ValidatePaths(profile);
+        var baseValidation = ValidatePaths(profile, otherProfiles);
         if (baseValidation.IsBlocked)
         {
             return baseValidation;
@@ -357,8 +453,14 @@ public sealed class SyncEngine
     }
 
     public ReverseSyncPlan PlanReverseSync(SyncProfile profile, CancellationToken ct = default)
+        => PlanReverseSync(profile, otherProfiles: null, ct);
+
+    public ReverseSyncPlan PlanReverseSync(
+        SyncProfile profile,
+        IEnumerable<SyncProfile>? otherProfiles,
+        CancellationToken ct = default)
     {
-        var validation = ValidateReverseSyncPaths(profile);
+        var validation = ValidateReverseSyncPaths(profile, otherProfiles);
         var plan = new ReverseSyncPlan
         {
             Warnings = [.. validation.Warnings]
@@ -380,31 +482,61 @@ public sealed class SyncEngine
             return plan;
         }
 
+        if (!PathNormalizer.TryResolveRealPath(sourceRoot, out var realSourceRoot) ||
+            !PathNormalizer.TryResolveRealPath(destRoot, out var realDestRoot))
+        {
+            plan.BlockedBySafetyCheck = true;
+            plan.SafetyErrorMessage = "同期フォルダの実体パスの検証に失敗しました。";
+            return plan;
+        }
+
         var matcher = new ExclusionMatcher(
             profile.ExcludePatterns,
             sourceRoot,
             profile.RespectGitIgnore,
             validation.RelativeDestinationInsideSource);
 
+        if (matcher.HasLoadError)
+        {
+            plan.BlockedBySafetyCheck = true;
+            plan.SafetyErrorMessage = matcher.LoadErrorMessage ?? "除外ルールの読み込みに失敗したため、安全のため逆反映をブロックしました。";
+            return plan;
+        }
+
         ScanDestinationForReverseSync(
             destRoot,
             destRoot,
+            realDestRoot,
             sourceRoot,
+            realSourceRoot,
             profile,
             matcher,
             plan,
+            depth: 0,
             ct);
 
         return plan;
     }
 
-    public async Task<ReverseSyncResult> ApplyReverseSyncAsync(
+    public Task<ReverseSyncResult> ApplyReverseSyncAsync(
         SyncProfile profile,
         IReadOnlyCollection<string> selectedRelativePaths,
         CancellationToken ct = default)
     {
+        var items = selectedRelativePaths
+            .Select(p => new ReverseSyncApprovedItem(p))
+            .ToList();
+        return ApplyReverseSyncAsync(profile, items, otherProfiles: null, ct);
+    }
+
+    public async Task<ReverseSyncResult> ApplyReverseSyncAsync(
+        SyncProfile profile,
+        IReadOnlyCollection<ReverseSyncApprovedItem> approvedItems,
+        IEnumerable<SyncProfile>? otherProfiles = null,
+        CancellationToken ct = default)
+    {
         var result = new ReverseSyncResult();
-        var validation = ValidateReverseSyncPaths(profile);
+        var validation = ValidateReverseSyncPaths(profile, otherProfiles);
 
         if (validation.IsBlocked)
         {
@@ -420,14 +552,14 @@ public sealed class SyncEngine
             return result;
         }
 
-        var requestedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var raw in selectedRelativePaths)
+        var requestedMap = new Dictionary<string, ReverseSyncApprovedItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in approvedItems)
         {
-            if (PathNormalizer.TryNormalizeSafeRelativePath(raw, out var norm) && norm != ".")
+            if (PathNormalizer.TryNormalizeSafeRelativePath(item.RelativePath, out var norm) && norm != ".")
             {
-                requestedSet.Add(norm);
+                requestedMap[norm] = item with { RelativePath = norm };
             }
-            else if (!string.IsNullOrWhiteSpace(raw))
+            else if (!string.IsNullOrWhiteSpace(item.RelativePath))
             {
                 result.SkippedCount++;
                 result.Logs.Add(new SyncLogEntry
@@ -435,13 +567,13 @@ public sealed class SyncEngine
                     ProfileId = profile.Id,
                     ProfileName = profile.Name,
                     Action = SyncLogAction.Warning,
-                    RelativePath = raw,
+                    RelativePath = item.RelativePath,
                     Message = "不正な相対パスのため逆反映をブロックしました"
                 });
             }
         }
 
-        if (requestedSet.Count == 0)
+        if (requestedMap.Count == 0)
         {
             result.Logs.Add(new SyncLogEntry
             {
@@ -454,7 +586,7 @@ public sealed class SyncEngine
         }
 
         // Re-plan fresh from disk so exclusion rules, .gitignore, symlinks, and diffs are re-verified (TOCTOU mitigation)
-        var freshPlan = PlanReverseSync(profile, ct);
+        var freshPlan = PlanReverseSync(profile, otherProfiles, ct);
         if (freshPlan.BlockedBySafetyCheck)
         {
             result.BlockedBySafetyCheck = true;
@@ -471,6 +603,20 @@ public sealed class SyncEngine
 
         var sourceRoot = PathNormalizer.NormalizeFullPath(profile.SourcePath);
         var destRoot = PathNormalizer.NormalizeFullPath(profile.DestinationPath);
+        if (!PathNormalizer.TryResolveRealPath(sourceRoot, out var realSourceRoot) ||
+            !PathNormalizer.TryResolveRealPath(destRoot, out var realDestRoot))
+        {
+            result.BlockedBySafetyCheck = true;
+            result.SafetyErrorMessage = "同期フォルダの実体パスの検証に失敗したため逆反映をブロックしました。";
+            result.Logs.Add(new SyncLogEntry
+            {
+                ProfileId = profile.Id,
+                ProfileName = profile.Name,
+                Action = SyncLogAction.Error,
+                Message = result.SafetyErrorMessage
+            });
+            return result;
+        }
 
         var skippedFileMap = new Dictionary<string, ReverseSyncSkippedItem>(StringComparer.OrdinalIgnoreCase);
         var skippedDirs = new List<(string NormalizedDir, ReverseSyncSkippedItem Item)>();
@@ -494,13 +640,58 @@ public sealed class SyncEngine
         var matchedRequested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var candidate in freshPlan.Candidates)
         {
-            if (!requestedSet.Contains(candidate.RelativePath))
+            if (!requestedMap.TryGetValue(candidate.RelativePath, out var approved))
             {
                 continue;
             }
 
             ct.ThrowIfCancellationRequested();
             matchedRequested.Add(candidate.RelativePath);
+
+            // Preview-to-Apply TOCTOU verification: reject if file content or conflict state mutated after review
+            if (!string.IsNullOrEmpty(approved.ExpectedDestinationSha256) &&
+                !string.Equals(candidate.DestinationSha256, approved.ExpectedDestinationSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                result.SkippedCount++;
+                result.Logs.Add(new SyncLogEntry
+                {
+                    ProfileId = profile.Id,
+                    ProfileName = profile.Name,
+                    Action = SyncLogAction.Warning,
+                    RelativePath = candidate.RelativePath,
+                    Message = "プレビュー確認後に同期先ファイルの内容が変更されたため、安全のため反映をスキップしました"
+                });
+                continue;
+            }
+
+            if (approved.ExpectedKind.HasValue && candidate.Kind != approved.ExpectedKind.Value)
+            {
+                result.SkippedCount++;
+                result.Logs.Add(new SyncLogEntry
+                {
+                    ProfileId = profile.Id,
+                    ProfileName = profile.Name,
+                    Action = SyncLogAction.Warning,
+                    RelativePath = candidate.RelativePath,
+                    Message = "プレビュー確認後に競合状態が変化したため、安全のため反映をスキップしました"
+                });
+                continue;
+            }
+
+            if (approved.ExpectedSourceSha256 is not null &&
+                !string.Equals(candidate.SourceSha256, approved.ExpectedSourceSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                result.SkippedCount++;
+                result.Logs.Add(new SyncLogEntry
+                {
+                    ProfileId = profile.Id,
+                    ProfileName = profile.Name,
+                    Action = SyncLogAction.Warning,
+                    RelativePath = candidate.RelativePath,
+                    Message = "プレビュー確認後に同期元ファイルが更新されたため、上書き防止のため反映をスキップしました"
+                });
+                continue;
+            }
 
             try
             {
@@ -521,13 +712,16 @@ public sealed class SyncEngine
 
                 await CopyFileAtomicallyWithRetryAsync(
                     destRoot,
+                    realDestRoot,
                     destPath,
                     sourceRoot,
+                    realSourceRoot,
                     sourcePath,
                     ct,
                     readLabel: "同期先",
                     writeLabel: "同期元",
-                    requireNoReparseInReadRoot: true).ConfigureAwait(false);
+                    requireNoReparseInReadRoot: true,
+                    expectedReadSha256Hex: approved.ExpectedDestinationSha256).ConfigureAwait(false);
 
                 result.CopiedCount++;
                 result.AppliedRelativePaths.Add(candidate.RelativePath);
@@ -566,7 +760,7 @@ public sealed class SyncEngine
         }
 
         // Record any requested paths that were blocked/skipped or already up-to-date
-        foreach (var req in requestedSet)
+        foreach (var req in requestedMap.Keys)
         {
             if (matchedRequested.Contains(req))
             {
@@ -619,13 +813,27 @@ public sealed class SyncEngine
     private void ScanDestinationForReverseSync(
         string currentDestDir,
         string destRoot,
+        string realDestRoot,
         string sourceRoot,
+        string realSourceRoot,
         SyncProfile profile,
         ExclusionMatcher matcher,
         ReverseSyncPlan plan,
+        int depth,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (depth >= MaxDirectoryDepth)
+        {
+            var relDir = PathNormalizer.NormalizeRelativePath(Path.GetRelativePath(destRoot, currentDestDir));
+            plan.SkippedItems.Add(new ReverseSyncSkippedItem
+            {
+                RelativePath = string.IsNullOrEmpty(relDir) ? "." : relDir + "/",
+                Reason = $"最大ディレクトリ階層（{MaxDirectoryDepth}階層）を超過したため走査を中断"
+            });
+            return;
+        }
 
         IEnumerable<string> subDirs;
         IEnumerable<string> files;
@@ -722,6 +930,15 @@ public sealed class SyncEngine
                     }
 
                     childMatcher = matcher.CreateChildScope(correspondingSourceDir, relPath);
+                    if (childMatcher.HasLoadError)
+                    {
+                        plan.SkippedItems.Add(new ReverseSyncSkippedItem
+                        {
+                            RelativePath = relPath + "/",
+                            Reason = childMatcher.LoadErrorMessage ?? ".gitignore の読み込みエラーのため保護スキップ"
+                        });
+                        continue;
+                    }
                 }
                 catch
                 {
@@ -737,10 +954,13 @@ public sealed class SyncEngine
             ScanDestinationForReverseSync(
                 dirPath,
                 destRoot,
+                realDestRoot,
                 sourceRoot,
+                realSourceRoot,
                 profile,
                 childMatcher,
                 plan,
+                depth + 1,
                 ct);
         }
 
@@ -763,7 +983,8 @@ public sealed class SyncEngine
             var isUnsafeFile = false;
             try
             {
-                isUnsafeFile = (fileInfo.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0;
+                isUnsafeFile = (fileInfo.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0 ||
+                               NativeFileSafety.IsHardLinkedOrUnsafeFile(filePath);
             }
             catch
             {
@@ -775,7 +996,7 @@ public sealed class SyncEngine
                 plan.SkippedItems.Add(new ReverseSyncSkippedItem
                 {
                     RelativePath = relPath,
-                    Reason = "シンボリックリンクまたは特殊ファイルのため除外"
+                    Reason = "シンボリックリンク・ハードリンクまたは特殊ファイルのため除外"
                 });
                 continue;
             }
@@ -825,9 +1046,11 @@ public sealed class SyncEngine
                 var destLength = fileInfo.Length;
                 var destLastWriteUtc = fileInfo.LastWriteTimeUtc;
                 var isSelected = SelectionResolver.IsPathSelected(profile, relPath);
+                var isHighRisk = IsHighRiskReverseSyncFile(relPath, out var highRiskReason);
 
                 if (!File.Exists(sourceTargetPath))
                 {
+                    var destHash = ComputeSha256Hex(realDestRoot, filePath, "同期先", ct);
                     plan.Candidates.Add(new ReverseSyncCandidate
                     {
                         RelativePath = relPath,
@@ -836,12 +1059,16 @@ public sealed class SyncEngine
                         Kind = ReverseSyncChangeKind.NewInSource,
                         DestinationSizeBytes = destLength,
                         DestinationLastWriteTimeUtc = destLastWriteUtc,
-                        IsAlreadySelectedInProfile = isSelected
+                        DestinationSha256 = destHash,
+                        SourceSha256 = null,
+                        IsAlreadySelectedInProfile = isSelected,
+                        IsHighRiskFile = isHighRisk,
+                        HighRiskReason = highRiskReason
                     });
                     continue;
                 }
 
-                var status = CompareFileStatus(fileInfo, sourceTargetPath, profile.UseContentHashCheck, ct);
+                var status = CompareFileStatus(realDestRoot, fileInfo, realSourceRoot, sourceTargetPath, profile.UseContentHashCheck, ct);
                 if (status == FileSyncStatus.Synced)
                 {
                     continue;
@@ -853,6 +1080,9 @@ public sealed class SyncEngine
                     ? ReverseSyncChangeKind.ConflictSourceNewer
                     : ReverseSyncChangeKind.UpdateSource;
 
+                var destSha = ComputeSha256Hex(realDestRoot, filePath, "同期先", ct);
+                var srcSha = ComputeSha256Hex(realSourceRoot, sourceTargetPath, "同期元", ct);
+
                 plan.Candidates.Add(new ReverseSyncCandidate
                 {
                     RelativePath = relPath,
@@ -863,7 +1093,11 @@ public sealed class SyncEngine
                     SourceSizeBytes = sourceInfo.Length,
                     DestinationLastWriteTimeUtc = destLastWriteUtc,
                     SourceLastWriteTimeUtc = sourceLastWriteUtc,
-                    IsAlreadySelectedInProfile = isSelected
+                    DestinationSha256 = destSha,
+                    SourceSha256 = srcSha,
+                    IsAlreadySelectedInProfile = isSelected,
+                    IsHighRiskFile = isHighRisk,
+                    HighRiskReason = highRiskReason
                 });
             }
             catch (OperationCanceledException)
@@ -879,6 +1113,35 @@ public sealed class SyncEngine
                 });
             }
         }
+    }
+
+    private static bool IsHighRiskReverseSyncFile(string normalizedRelPath, out string? reason)
+    {
+        reason = null;
+        var fileName = Path.GetFileName(normalizedRelPath);
+
+        if (string.Equals(fileName, ".gitignore", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileName, ".gitattributes", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "Git設定ファイル（.gitignore 等の変更は除外ルールに影響する可能性があります）";
+            return true;
+        }
+
+        if (PathNormalizer.IsSameOrDescendantRelative(normalizedRelPath, ".vscode") ||
+            PathNormalizer.IsSameOrDescendantRelative(normalizedRelPath, ".github/workflows"))
+        {
+            reason = "IDE／ワークフロー自動実行設定ファイル";
+            return true;
+        }
+
+        var ext = Path.GetExtension(fileName);
+        if (!string.IsNullOrEmpty(ext) && HighRiskReverseSyncExtensions.Contains(ext))
+        {
+            reason = $"実行可能ファイルまたはスクリプト ({ext})";
+            return true;
+        }
+
+        return false;
     }
 
     private static void EnsureSafeCopyEndpoints(
@@ -951,16 +1214,30 @@ public sealed class SyncEngine
     private List<FileTreeNode> ScanDirectory(
         string currentDir,
         string sourceRoot,
+        string realSourceRoot,
         string destRoot,
+        string realDestRoot,
         SyncProfile profile,
         ExclusionMatcher matcher,
         HashSet<string> selectedRelativeFiles,
         SyncSummary summary,
+        int depth,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         var nodes = new List<FileTreeNode>();
+
+        if (depth >= MaxDirectoryDepth)
+        {
+            var depthWarning = $"最大ディレクトリ階層（{MaxDirectoryDepth}階層）を超過したフォルダがあるため走査を中断しました。";
+            if (!summary.SafetyWarnings.Contains(depthWarning))
+            {
+                summary.SafetyWarnings.Add(depthWarning);
+            }
+            summary.ErrorFiles++;
+            return nodes;
+        }
 
         IEnumerable<string> subDirs;
         IEnumerable<string> files;
@@ -1036,17 +1313,32 @@ public sealed class SyncEngine
             else
             {
                 var childMatcher = matcher.CreateChildScope(dirPath, relPath);
-                dirNode.Children = ScanDirectory(
-                    dirPath,
-                    sourceRoot,
-                    destRoot,
-                    profile,
-                    childMatcher,
-                    selectedRelativeFiles,
-                    summary,
-                    ct);
+                if (childMatcher.HasLoadError)
+                {
+                    // Fail closed: never scan or sync a directory whose .gitignore failed to load
+                    dirNode.IsChecked = false;
+                    dirNode.Status = FileSyncStatus.Error;
+                    dirNode.ErrorMessage = childMatcher.LoadErrorMessage ?? ".gitignore の読み込みに失敗しました。";
+                    dirNode.ErrorFileCount = 1;
+                    summary.ErrorFiles++;
+                }
+                else
+                {
+                    dirNode.Children = ScanDirectory(
+                        dirPath,
+                        sourceRoot,
+                        realSourceRoot,
+                        destRoot,
+                        realDestRoot,
+                        profile,
+                        childMatcher,
+                        selectedRelativeFiles,
+                        summary,
+                        depth + 1,
+                        ct);
 
-                RollUpDirectoryNode(dirNode, profile);
+                    RollUpDirectoryNode(dirNode, profile);
+                }
             }
 
             nodes.Add(dirNode);
@@ -1072,9 +1364,14 @@ public sealed class SyncEngine
             summary.TotalSourceFiles++;
 
             var isReparsePoint = false;
+            var isHardLinked = false;
             try
             {
                 isReparsePoint = (fileInfo.Attributes & FileAttributes.ReparsePoint) != 0;
+                if (!isReparsePoint)
+                {
+                    isHardLinked = NativeFileSafety.IsHardLinkedOrUnsafeFile(filePath);
+                }
             }
             catch
             {
@@ -1087,10 +1384,15 @@ public sealed class SyncEngine
                 isExcluded = true;
                 matchedRule = "シンボリックリンクファイル（セキュリティ保護のため自動除外）";
             }
+            else if (!isExcluded && isHardLinked)
+            {
+                isExcluded = true;
+                matchedRule = "ハードリンクまたは特殊ファイル（セキュリティ保護のため自動除外）";
+            }
 
             long sizeBytes = 0;
             var lastWriteUtc = DateTimeOffset.MinValue;
-            if (!isExcluded && !isReparsePoint)
+            if (!isExcluded && !isReparsePoint && !isHardLinked)
             {
                 try
                 {
@@ -1151,7 +1453,7 @@ public sealed class SyncEngine
                         // Guard against junction/symlink directories in destination before reading/comparing
                         EnsureSafeDestinationTarget(destRoot, targetPath, allowReparsePointFile: false);
 
-                        var status = CompareFileStatus(fileInfo, targetPath, profile.UseContentHashCheck, ct);
+                        var status = CompareFileStatus(realSourceRoot, fileInfo, realDestRoot, targetPath, profile.UseContentHashCheck, ct);
                         fileNode.Status = status;
 
                         switch (status)
@@ -1262,7 +1564,9 @@ public sealed class SyncEngine
     }
 
     private static FileSyncStatus CompareFileStatus(
+        string realSourceRoot,
         FileInfo sourceInfo,
+        string realTargetRoot,
         string targetPath,
         bool useContentHashCheck,
         CancellationToken ct)
@@ -1295,7 +1599,7 @@ public sealed class SyncEngine
         // verify content via SHA-256 when hash check is enabled.
         if (useContentHashCheck)
         {
-            return AreFileContentsIdentical(sourceInfo.FullName, targetPath, ct)
+            return AreFileContentsIdentical(realSourceRoot, sourceInfo.FullName, realTargetRoot, targetPath, ct)
                 ? FileSyncStatus.Synced
                 : FileSyncStatus.OutOfSync;
         }
@@ -1306,14 +1610,24 @@ public sealed class SyncEngine
             : FileSyncStatus.OutOfSync;
     }
 
-    private static bool AreFileContentsIdentical(string pathA, string pathB, CancellationToken ct)
+    private static bool AreFileContentsIdentical(
+        string realRootA,
+        string pathA,
+        string realRootB,
+        string pathB,
+        CancellationToken ct)
     {
-        var hashA = ComputeSha256(pathA, ct);
-        var hashB = ComputeSha256(pathB, ct);
+        var hashA = ComputeSha256(realRootA, pathA, "読み取り元", ct);
+        var hashB = ComputeSha256(realRootB, pathB, "比較先", ct);
         return CryptographicOperations.FixedTimeEquals(hashA, hashB);
     }
 
-    private static byte[] ComputeSha256(string path, CancellationToken ct)
+    private static string ComputeSha256Hex(string realRoot, string path, string label, CancellationToken ct)
+    {
+        return Convert.ToHexString(ComputeSha256(realRoot, path, label, ct));
+    }
+
+    private static byte[] ComputeSha256(string realRoot, string path, string label, CancellationToken ct)
     {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
         {
@@ -1321,6 +1635,9 @@ public sealed class SyncEngine
         }
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, StreamBufferSize);
+        // Handle-based verification mitigates TOCTOU symlink/junction swaps and hard-link smuggling
+        NativeFileSafety.VerifySafeReadHandle(stream.SafeFileHandle, realRoot, label);
+
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[StreamBufferSize];
         int bytesRead;
@@ -1338,9 +1655,15 @@ public sealed class SyncEngine
         string destRoot,
         HashSet<string> selectedRelativeFiles,
         SyncSummary summary,
+        int depth,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (depth >= MaxDirectoryDepth)
+        {
+            return;
+        }
 
         IEnumerable<string> subDirs;
         IEnumerable<string> files;
@@ -1393,7 +1716,7 @@ public sealed class SyncEngine
                 continue;
             }
 
-            ScanDestinationOrphans(dirPath, destRoot, selectedRelativeFiles, summary, ct);
+            ScanDestinationOrphans(dirPath, destRoot, selectedRelativeFiles, summary, depth + 1, ct);
         }
     }
 
@@ -1420,19 +1743,26 @@ public sealed class SyncEngine
 
     private static async Task CopyFileAtomicallyWithRetryAsync(
         string readRoot,
+        string realReadRoot,
         string readPath,
         string writeRoot,
+        string realWriteRoot,
         string targetPath,
         CancellationToken ct,
         string readLabel = "同期元",
         string writeLabel = "同期先",
-        bool requireNoReparseInReadRoot = false)
+        bool requireNoReparseInReadRoot = false,
+        string? expectedReadSha256Hex = null)
     {
         var targetDir = Path.GetDirectoryName(targetPath);
         if (string.IsNullOrEmpty(targetDir))
         {
             throw new IOException($"Invalid target path: {targetPath}");
         }
+
+        byte[]? expectedHashBytes = !string.IsNullOrEmpty(expectedReadSha256Hex)
+            ? Convert.FromHexString(expectedReadSha256Hex)
+            : null;
 
         Exception? lastError = null;
         for (var attempt = 0; attempt < CopyRetryCount; attempt++)
@@ -1448,15 +1778,44 @@ public sealed class SyncEngine
             var tempPath = Path.Combine(targetDir, $".{Guid.NewGuid().ToString("N")[..12]}.siftsync.tmp");
             try
             {
-                // Capture source timestamp BEFORE reading so concurrent mid-copy edits are detected on next scan
-                var sourceLastWriteUtc = File.GetLastWriteTimeUtc(readPath);
+                DateTime sourceLastWriteUtc;
 
                 await using (var sourceStream = new FileStream(
                     readPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, StreamBufferSize, useAsync: true))
-                await using (var targetStream = new FileStream(
-                    tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamBufferSize, useAsync: true))
                 {
-                    await sourceStream.CopyToAsync(targetStream, ct).ConfigureAwait(false);
+                    // Handle-based verification eliminates symlink/junction swap and hard-link TOCTOU
+                    NativeFileSafety.VerifySafeReadHandle(sourceStream.SafeFileHandle, realReadRoot, readLabel);
+
+                    // Capture timestamp from the exact verified handle BEFORE reading
+                    sourceLastWriteUtc = File.GetLastWriteTimeUtc(sourceStream.SafeFileHandle);
+
+                    await using var targetStream = new FileStream(
+                        tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamBufferSize, useAsync: true);
+
+                    // Verify newly created temp file actually resides under realWriteRoot
+                    NativeFileSafety.VerifySafeWriteHandle(targetStream.SafeFileHandle, realWriteRoot, writeLabel);
+
+                    if (expectedHashBytes is not null)
+                    {
+                        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        var buffer = new byte[StreamBufferSize];
+                        int bytesRead;
+                        while ((bytesRead = await sourceStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+                        {
+                            hasher.AppendData(buffer, 0, bytesRead);
+                            await targetStream.WriteAsync(buffer.AsMemory(0, bytesRead), ct).ConfigureAwait(false);
+                        }
+
+                        var copiedHash = hasher.GetHashAndReset();
+                        if (!CryptographicOperations.FixedTimeEquals(copiedHash, expectedHashBytes))
+                        {
+                            throw new UnauthorizedAccessException("コピー中にファイル内容が承認時のハッシュと一致しなくなったため反映をブロックしました。");
+                        }
+                    }
+                    else
+                    {
+                        await sourceStream.CopyToAsync(targetStream, ct).ConfigureAwait(false);
+                    }
                 }
 
                 File.SetLastWriteTimeUtc(tempPath, sourceLastWriteUtc);
@@ -1464,19 +1823,8 @@ public sealed class SyncEngine
                 // Final safety re-check right before modifying attributes / moving into target
                 EnsureSafeDestinationTarget(writeRoot, targetPath, allowReparsePointFile: false, writeLabel);
 
-                if (File.Exists(targetPath))
-                {
-                    var attrs = File.GetAttributes(targetPath);
-                    if ((attrs & FileAttributes.ReparsePoint) != 0)
-                    {
-                        throw new UnauthorizedAccessException($"{writeLabel}ファイルがシンボリックリンクに置換されたため操作をブロックしました。");
-                    }
-
-                    if ((attrs & FileAttributes.ReadOnly) != 0)
-                    {
-                        File.SetAttributes(targetPath, attrs & ~FileAttributes.ReadOnly);
-                    }
-                }
+                // Clear ReadOnly via handle opened with FILE_FLAG_OPEN_REPARSE_POINT (never follows symlinks or mutates hardlinks)
+                NativeFileSafety.VerifyAndClearReadOnlyByHandleIfExists(realWriteRoot, targetPath, writeLabel);
 
                 File.Move(tempPath, targetPath, overwrite: true);
                 return;
@@ -1515,7 +1863,11 @@ public sealed class SyncEngine
         }
     }
 
-    private static async Task DeleteFileWithRetryAsync(string destRoot, string targetPath, CancellationToken ct)
+    private static async Task DeleteFileWithRetryAsync(
+        string destRoot,
+        string realDestRoot,
+        string targetPath,
+        CancellationToken ct)
     {
         Exception? lastError = null;
         for (var attempt = 0; attempt < CopyRetryCount; attempt++)
@@ -1531,16 +1883,8 @@ public sealed class SyncEngine
                     return;
                 }
 
-                var attrs = File.GetAttributes(targetPath);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
-                {
-                    throw new UnauthorizedAccessException("同期先ファイルがシンボリックリンクのため削除をブロックしました。");
-                }
-
-                if ((attrs & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(targetPath, attrs & ~FileAttributes.ReadOnly);
-                }
+                // Handle-based reparse/containment check and safe ReadOnly clearance
+                NativeFileSafety.VerifyAndClearReadOnlyByHandleIfExists(realDestRoot, targetPath, "同期先");
 
                 File.Delete(targetPath);
                 return;
@@ -1558,9 +1902,9 @@ public sealed class SyncEngine
         throw lastError ?? new IOException($"Failed to delete {targetPath}");
     }
 
-    private static void PruneEmptyDirectories(string rootDir, CancellationToken ct)
+    private static void PruneEmptyDirectories(string rootDir, int depth, CancellationToken ct)
     {
-        if (!Directory.Exists(rootDir))
+        if (depth >= MaxDirectoryDepth || !Directory.Exists(rootDir))
         {
             return;
         }
@@ -1591,7 +1935,7 @@ public sealed class SyncEngine
                 continue;
             }
 
-            PruneEmptyDirectories(subDir, ct);
+            PruneEmptyDirectories(subDir, depth + 1, ct);
 
             try
             {

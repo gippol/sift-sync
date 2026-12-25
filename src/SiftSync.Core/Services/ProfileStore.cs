@@ -6,6 +6,7 @@ namespace SiftSync.Core.Services;
 public sealed class ProfileStore
 {
     private const long MaxSettingsFileBytes = 10 * 1024 * 1024;
+    private const int MaxProfiles = 200;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -41,15 +42,50 @@ public sealed class ProfileStore
 
             try
             {
+                var dir = Path.GetDirectoryName(SettingsFilePath);
+                if (!string.IsNullOrEmpty(dir) && PathNormalizer.HasReparsePointInPathOrAncestors(dir))
+                {
+                    return new AppSettings();
+                }
+
                 var info = new FileInfo(SettingsFilePath);
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                if ((info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0 ||
                     info.Length > MaxSettingsFileBytes)
                 {
                     return new AppSettings();
                 }
 
-                var json = File.ReadAllText(SettingsFilePath);
-                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                string? canonicalDir = null;
+                if (!string.IsNullOrEmpty(dir) && PathNormalizer.TryResolveRealPath(dir, out var resolvedDir))
+                {
+                    canonicalDir = resolvedDir;
+                }
+
+                using var stream = new FileStream(
+                    SettingsFilePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize: 16384);
+
+                NativeFileSafety.VerifySafeReadHandle(stream.SafeFileHandle, canonicalDir, "設定ファイル");
+
+                using var ms = new MemoryStream();
+                var buffer = new byte[16384];
+                long totalRead = 0;
+                int bytesRead;
+                while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    totalRead += bytesRead;
+                    if (totalRead > MaxSettingsFileBytes)
+                    {
+                        return new AppSettings();
+                    }
+                    ms.Write(buffer, 0, bytesRead);
+                }
+
+                ms.Position = 0;
+                var settings = JsonSerializer.Deserialize<AppSettings>(ms, JsonOptions);
                 return Sanitize(settings ?? new AppSettings());
             }
             catch
@@ -84,8 +120,35 @@ public sealed class ProfileStore
             var tempPath = $"{SettingsFilePath}.{Guid.NewGuid():N}.tmp";
             try
             {
-                var json = JsonSerializer.Serialize(settings, JsonOptions);
-                File.WriteAllText(tempPath, json);
+                string? canonicalDir = null;
+                if (!string.IsNullOrEmpty(dir) && PathNormalizer.TryResolveRealPath(dir, out var resolvedDir))
+                {
+                    canonicalDir = resolvedDir;
+                }
+
+                var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(settings, JsonOptions);
+                using (var tempStream = new FileStream(
+                    tempPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 16384))
+                {
+                    if (!string.IsNullOrEmpty(canonicalDir))
+                    {
+                        NativeFileSafety.VerifySafeWriteHandle(tempStream.SafeFileHandle, canonicalDir, "設定ファイル");
+                    }
+
+                    tempStream.Write(jsonBytes, 0, jsonBytes.Length);
+                    tempStream.Flush();
+                }
+
+                if (File.Exists(SettingsFilePath) &&
+                    (File.GetAttributes(SettingsFilePath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new UnauthorizedAccessException("設定ファイルがシンボリックリンクに置換されたため保存をブロックしました。");
+                }
+
                 File.Move(tempPath, SettingsFilePath, overwrite: true);
             }
             catch
@@ -131,6 +194,10 @@ public sealed class ProfileStore
     {
         settings.Profiles ??= new List<SyncProfile>();
         settings.Profiles.RemoveAll(p => p is null);
+        if (settings.Profiles.Count > MaxProfiles)
+        {
+            settings.Profiles = settings.Profiles.Take(MaxProfiles).ToList();
+        }
 
         var seenIds = new HashSet<Guid>();
 
@@ -156,9 +223,10 @@ public sealed class ProfileStore
             else
             {
                 profile.ExcludePatterns = profile.ExcludePatterns
-                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Where(p => ExclusionMatcher.ValidateUserPattern(p, out _))
                     .Select(p => p.Trim())
                     .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(ExclusionMatcher.MaxRulesPerScope)
                     .ToList();
             }
         }

@@ -177,9 +177,12 @@ public sealed class FileNodeViewModel : ObservableObject
         _isExpanded = expandedRelativePaths.Contains(RelativePath)
             || (autoExpandTopLevel && depth == 0 && IsDirectory && !IsExcludedByRule);
 
-        foreach (var child in model.Children)
+        if (depth < SiftSync.Core.Services.SyncEngine.MaxDirectoryDepth)
         {
-            Children.Add(new FileNodeViewModel(child, onUserSelectionToggled, expandedRelativePaths, autoExpandTopLevel, depth + 1));
+            foreach (var child in model.Children)
+            {
+                Children.Add(new FileNodeViewModel(child, onUserSelectionToggled, expandedRelativePaths, autoExpandTopLevel, depth + 1));
+            }
         }
     }
 

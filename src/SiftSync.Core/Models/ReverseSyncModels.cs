@@ -7,6 +7,12 @@ public enum ReverseSyncChangeKind
     ConflictSourceNewer
 }
 
+public sealed record ReverseSyncApprovedItem(
+    string RelativePath,
+    string? ExpectedDestinationSha256 = null,
+    string? ExpectedSourceSha256 = null,
+    ReverseSyncChangeKind? ExpectedKind = null);
+
 public sealed class ReverseSyncCandidate
 {
     public string RelativePath { get; set; } = string.Empty;
@@ -17,9 +23,13 @@ public sealed class ReverseSyncCandidate
     public long? SourceSizeBytes { get; set; }
     public DateTimeOffset DestinationLastWriteTimeUtc { get; set; }
     public DateTimeOffset? SourceLastWriteTimeUtc { get; set; }
+    public string DestinationSha256 { get; set; } = string.Empty;
+    public string? SourceSha256 { get; set; }
     public bool IsAlreadySelectedInProfile { get; set; }
+    public bool IsHighRiskFile { get; set; }
+    public string? HighRiskReason { get; set; }
 
-    public bool DefaultSelected => Kind != ReverseSyncChangeKind.ConflictSourceNewer;
+    public bool DefaultSelected => Kind != ReverseSyncChangeKind.ConflictSourceNewer && !IsHighRiskFile;
 }
 
 public sealed class ReverseSyncSkippedItem
@@ -39,6 +49,7 @@ public sealed class ReverseSyncPlan
     public int NewFileCount => Candidates.Count(c => c.Kind == ReverseSyncChangeKind.NewInSource);
     public int UpdateFileCount => Candidates.Count(c => c.Kind == ReverseSyncChangeKind.UpdateSource);
     public int ConflictFileCount => Candidates.Count(c => c.Kind == ReverseSyncChangeKind.ConflictSourceNewer);
+    public int HighRiskFileCount => Candidates.Count(c => c.IsHighRiskFile);
 }
 
 public sealed class ReverseSyncResult
