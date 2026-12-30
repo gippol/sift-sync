@@ -1142,6 +1142,132 @@ await RunTest("Security: engine-level cross-profile destination overlap guard, P
     return Task.CompletedTask;
 });
 
+await RunTest("ExclusionMatcher: BuildExactPathPattern and BuildExtensionPattern helpers", () =>
+{
+    Assert(ExclusionMatcher.BuildExactPathPattern("docs", isDirectory: true) == "/docs/", "Root dir pattern should be anchored");
+    Assert(ExclusionMatcher.BuildExactPathPattern("docs/private", isDirectory: true) == "/docs/private/", "Nested dir pattern should be anchored");
+    Assert(ExclusionMatcher.BuildExactPathPattern("src/notes.txt", isDirectory: false) == "/src/notes.txt", "File pattern should be anchored");
+    Assert(ExclusionMatcher.BuildExactPathPattern("!bang.txt", isDirectory: false) == "/!bang.txt", "Leading ! file should stay anchored and valid");
+    Assert(ExclusionMatcher.BuildExactPathPattern(".", isDirectory: true) is null, "Root '.' should return null");
+    Assert(ExclusionMatcher.BuildExactPathPattern("../outside", isDirectory: false) is null, "Traversal path should return null");
+
+    var bracketFilePattern = ExclusionMatcher.BuildExactPathPattern("app/[id]/page.tsx", isDirectory: false);
+    var bracketDirPattern = ExclusionMatcher.BuildExactPathPattern("routes/[slug]", isDirectory: true);
+    var rangeFilePattern = ExclusionMatcher.BuildExactPathPattern("reports/q[1-3].txt", isDirectory: false);
+    Assert(bracketFilePattern == "/app/[[]id]/page.tsx", $"Bracket file pattern should escape '[', got {bracketFilePattern}");
+    Assert(bracketDirPattern == "/routes/[[]slug]/", $"Bracket dir pattern should escape '[', got {bracketDirPattern}");
+
+    var anchoredMatcher = new ExclusionMatcher(["/docs/", "/src/notes.txt", bracketFilePattern!, bracketDirPattern!, rangeFilePattern!]);
+    Assert(anchoredMatcher.IsExcluded("docs/a.md", false, out _), "/docs/ should exclude docs/a.md");
+    Assert(!anchoredMatcher.IsExcluded("other/docs/a.md", false, out _), "/docs/ MUST NOT exclude other/docs/a.md");
+    Assert(anchoredMatcher.IsExcluded("src/notes.txt", false, out _), "/src/notes.txt should exclude exact file");
+    Assert(!anchoredMatcher.IsExcluded("other/notes.txt", false, out _), "/src/notes.txt MUST NOT exclude other/notes.txt");
+    Assert(anchoredMatcher.IsExcluded("app/[id]/page.tsx", false, out _), "Bracket file pattern MUST exclude literal app/[id]/page.tsx");
+    Assert(!anchoredMatcher.IsExcluded("app/i/page.tsx", false, out _), "Bracket file pattern MUST NOT act as regex char class for app/i/page.tsx");
+    Assert(anchoredMatcher.IsExcluded("routes/[slug]/index.ts", false, out _), "Bracket dir pattern MUST exclude routes/[slug]/index.ts");
+    Assert(!anchoredMatcher.IsExcluded("routes/s/index.ts", false, out _), "Bracket dir pattern MUST NOT match routes/s/index.ts");
+    Assert(anchoredMatcher.IsExcluded("reports/q[1-3].txt", false, out _), "Range bracket file MUST exclude literally");
+    Assert(!anchoredMatcher.IsExcluded("reports/q2.txt", false, out _), "Range bracket file MUST NOT match reports/q2.txt");
+
+    Assert(ExclusionMatcher.BuildExtensionPattern("backup.bak") == "*.bak", "Simple extension pattern");
+    Assert(ExclusionMatcher.BuildExtensionPattern("dir/app.config.json") == "*.json", "Multi-dot file should use last extension");
+    Assert(ExclusionMatcher.BuildExtensionPattern("MyApp.Core/") is null, "Trailing-slash directory path should return null");
+    Assert(ExclusionMatcher.BuildExtensionPattern(@"dir\MyApp.Core\") is null, "Trailing-backslash directory path should return null");
+    Assert(ExclusionMatcher.BuildExtensionPattern(".env") is null, "Dotfile without base name should return null");
+    Assert(ExclusionMatcher.BuildExtensionPattern(".gitignore") is null, ".gitignore should return null");
+    Assert(ExclusionMatcher.BuildExtensionPattern("README") is null, "Extensionless file should return null");
+
+    return Task.CompletedTask;
+});
+
+await RunTest("SyncEngine: SynchronizePathAsync syncs only target file or folder without touching other scopes", async () =>
+{
+    var root = CreateTempDir("scoped-sync");
+    try
+    {
+        var src = Path.Combine(root, "src");
+        var dst = Path.Combine(root, "dst");
+        Directory.CreateDirectory(Path.Combine(src, "alpha"));
+        Directory.CreateDirectory(Path.Combine(src, "beta"));
+        Directory.CreateDirectory(Path.Combine(dst, "alpha"));
+        Directory.CreateDirectory(Path.Combine(dst, "beta"));
+
+        File.WriteAllText(Path.Combine(src, "alpha", "one.cs"), "alpha-one");
+        File.WriteAllText(Path.Combine(src, "alpha", "two.cs"), "alpha-two");
+        File.WriteAllText(Path.Combine(src, "alpha", ".env"), "SECRET=1");
+        File.WriteAllText(Path.Combine(src, "beta", "other.cs"), "beta-other");
+
+        // Plant orphans in both alpha and beta destinations
+        File.WriteAllText(Path.Combine(dst, "alpha", "orphan-alpha.cs"), "old-alpha");
+        File.WriteAllText(Path.Combine(dst, "beta", "orphan-beta.cs"), "old-beta");
+
+        var profile = new SyncProfile
+        {
+            Name = "ScopedTest",
+            SourcePath = src,
+            DestinationPath = dst,
+            CleanOrphansInDestination = true,
+            UseContentHashCheck = true
+        };
+        SelectionResolver.SetSelection(profile, ".", true);
+
+        var engine = new SyncEngine();
+
+        // 1. Single-file sync: only alpha/one.cs should be copied; nothing else copied or deleted
+        var fileRes = await engine.SynchronizePathAsync(profile, "alpha/one.cs");
+        Assert(!fileRes.BlockedBySafetyCheck && fileRes.CopiedCount == 1 && fileRes.DeletedCount == 0 && fileRes.ErrorCount == 0,
+            $"Single-file sync unexpected result: copied={fileRes.CopiedCount}, deleted={fileRes.DeletedCount}, errors={fileRes.ErrorCount}");
+        Assert(File.Exists(Path.Combine(dst, "alpha", "one.cs")), "alpha/one.cs must be copied");
+        Assert(!File.Exists(Path.Combine(dst, "alpha", "two.cs")), "alpha/two.cs must NOT be copied yet");
+        Assert(!File.Exists(Path.Combine(dst, "beta", "other.cs")), "beta/other.cs must NOT be copied");
+        Assert(File.Exists(Path.Combine(dst, "alpha", "orphan-alpha.cs")), "alpha orphan must NOT be touched during single-file sync");
+        Assert(File.Exists(Path.Combine(dst, "beta", "orphan-beta.cs")), "beta orphan must NOT be touched");
+        Assert(profile.LastSyncedAt is null, "Scoped sync must not overwrite profile LastSyncedAt");
+
+        // 2. Single-folder sync: alpha/two.cs copied, alpha/orphan-alpha.cs deleted, .env still excluded, beta untouched
+        var dirRes = await engine.SynchronizePathAsync(profile, "alpha");
+        Assert(!dirRes.BlockedBySafetyCheck && dirRes.CopiedCount == 1 && dirRes.DeletedCount == 1 && dirRes.ErrorCount == 0,
+            $"Single-folder sync unexpected result: copied={dirRes.CopiedCount}, deleted={dirRes.DeletedCount}, errors={dirRes.ErrorCount}");
+        Assert(File.Exists(Path.Combine(dst, "alpha", "two.cs")), "alpha/two.cs must be copied");
+        Assert(!File.Exists(Path.Combine(dst, "alpha", ".env")), ".env MUST remain excluded even in scoped sync");
+        Assert(!File.Exists(Path.Combine(dst, "alpha", "orphan-alpha.cs")), "alpha orphan should be cleaned during alpha sync");
+        Assert(!File.Exists(Path.Combine(dst, "beta", "other.cs")), "beta/other.cs must still be untouched");
+        Assert(File.Exists(Path.Combine(dst, "beta", "orphan-beta.cs")), "beta orphan must still be untouched");
+
+        // 3. Direct scoped sync on an excluded file copies nothing
+        var excludedRes = await engine.SynchronizePathAsync(profile, "alpha/.env");
+        Assert(!excludedRes.BlockedBySafetyCheck && excludedRes.CopiedCount == 0, "Excluded file must never be copied");
+        Assert(!File.Exists(Path.Combine(dst, "alpha", ".env")), ".env must not exist in destination");
+
+        // 4. Traversal scope path must be blocked
+        var badRes = await engine.SynchronizePathAsync(profile, "../escape.txt");
+        Assert(badRes.BlockedBySafetyCheck, "Traversal scope path must be blocked");
+
+        // 5. Scoped folder sync removes the scoped directory itself when all files under it are deleted as orphans
+        Directory.CreateDirectory(Path.Combine(dst, "gamma", "sub"));
+        File.WriteAllText(Path.Combine(dst, "gamma", "sub", "stale.cs"), "stale");
+        var pruneDirRes = await engine.SynchronizePathAsync(profile, "gamma");
+        Assert(!pruneDirRes.BlockedBySafetyCheck && pruneDirRes.DeletedCount == 1 && pruneDirRes.ErrorCount == 0,
+            $"Scoped folder prune unexpected result: deleted={pruneDirRes.DeletedCount}, errors={pruneDirRes.ErrorCount}");
+        Assert(!Directory.Exists(Path.Combine(dst, "gamma")), "Empty scoped destination directory itself should be pruned");
+        Assert(Directory.Exists(dst), "Destination root must never be pruned");
+        Assert(File.Exists(Path.Combine(dst, "beta", "orphan-beta.cs")), "Sibling beta orphan must remain untouched");
+
+        // 6. Scoped single-file orphan deletion prunes now-empty parent directories up to (excluding) destRoot
+        Directory.CreateDirectory(Path.Combine(dst, "delta", "nested"));
+        File.WriteAllText(Path.Combine(dst, "delta", "nested", "old.cs"), "old");
+        var pruneFileRes = await engine.SynchronizePathAsync(profile, "delta/nested/old.cs");
+        Assert(!pruneFileRes.BlockedBySafetyCheck && pruneFileRes.DeletedCount == 1 && pruneFileRes.ErrorCount == 0,
+            $"Scoped single-file orphan cleanup unexpected result: deleted={pruneFileRes.DeletedCount}, errors={pruneFileRes.ErrorCount}");
+        Assert(!Directory.Exists(Path.Combine(dst, "delta")), "Empty ancestor directories under destRoot should be pruned");
+        Assert(Directory.Exists(dst), "Destination root must still exist");
+    }
+    finally
+    {
+        CleanupDir(root);
+    }
+});
+
 Console.WriteLine();
 Console.WriteLine($"Total: {passed + failed}, Passed: {passed}, Failed: {failed}");
 return failed == 0 ? 0 : 1;

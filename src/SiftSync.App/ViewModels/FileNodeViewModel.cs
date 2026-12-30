@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using SiftSync.Core.Models;
+using SiftSync.Core.Services;
 
 namespace SiftSync.App.ViewModels;
 
@@ -36,6 +37,50 @@ public sealed class FileNodeViewModel : ObservableObject
     public ObservableCollection<FileNodeViewModel> Children { get; } = new();
 
     public bool IsSelectable => !IsExcludedByRule;
+
+    public string? ExactExclusionPattern => ExclusionMatcher.BuildExactPathPattern(RelativePath, IsDirectory);
+
+    public string? ExtensionExclusionPattern => IsDirectory ? null : ExclusionMatcher.BuildExtensionPattern(Name);
+
+    public bool HasExtensionExclusionPattern => !string.IsNullOrEmpty(ExtensionExclusionPattern);
+
+    public bool CanExcludePath => !IsExcludedByRule && !string.IsNullOrEmpty(ExactExclusionPattern);
+
+    public bool CanExcludeExtension => !IsExcludedByRule && HasExtensionExclusionPattern;
+
+    public bool CanAddExclusionRule => CanExcludePath || CanExcludeExtension;
+
+    public bool CanSyncNode => !IsExcludedByRule;
+
+    public string ExcludePathMenuHeader => ExactExclusionPattern is not null
+        ? $"このパスを除外 ({ExactExclusionPattern})"
+        : "このパスを除外";
+
+    public string ExcludeExtensionMenuHeader => ExtensionExclusionPattern is not null
+        ? $"この拡張子を除外 ({ExtensionExclusionPattern})"
+        : "この拡張子を除外";
+
+    public string SyncNodeMenuHeader
+    {
+        get
+        {
+            if (IsExcludedByRule)
+            {
+                return "この項目だけ今すぐ同期（除外ルール保護中）";
+            }
+
+            if (IsDirectory)
+            {
+                return IsChecked == false
+                    ? "選択してこのフォルダだけ同期"
+                    : "このフォルダだけ今すぐ同期";
+            }
+
+            return IsChecked != true
+                ? "選択してこのファイルだけ同期"
+                : "このファイルだけ今すぐ同期";
+        }
+    }
 
     public string IconGlyph => IsDirectory
         ? (IsExpanded ? "📂" : "📁")
@@ -113,7 +158,10 @@ public sealed class FileNodeViewModel : ObservableObject
 
             if (_suppressSelectionCallback)
             {
-                SetProperty(ref _isChecked, value);
+                if (SetProperty(ref _isChecked, value))
+                {
+                    OnPropertyChanged(nameof(SyncNodeMenuHeader));
+                }
                 return;
             }
 
@@ -121,7 +169,10 @@ public sealed class FileNodeViewModel : ObservableObject
             // true -> click -> false; false/null -> click -> true
             bool targetState = _isChecked == true ? false : true;
             _suppressSelectionCallback = true;
-            SetProperty(ref _isChecked, targetState);
+            if (SetProperty(ref _isChecked, targetState))
+            {
+                OnPropertyChanged(nameof(SyncNodeMenuHeader));
+            }
             _suppressSelectionCallback = false;
 
             _onUserSelectionToggled(this, targetState);

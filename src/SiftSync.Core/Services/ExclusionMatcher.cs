@@ -190,6 +190,66 @@ public sealed class ExclusionMatcher
         return true;
     }
 
+    /// <summary>
+    /// Builds an anchored relative-path exclusion pattern for a specific tree node
+    /// (e.g. "/docs/private/" for a directory, "/src/secret.txt" for a file).
+    /// Escapes '[' as '[[]' so paths containing brackets (e.g. "app/[id]/page.tsx") match literally.
+    /// </summary>
+    public static string? BuildExactPathPattern(string? relativePath, bool isDirectory)
+    {
+        if (!PathNormalizer.TryNormalizeSafeRelativePath(relativePath, out var normalized) || normalized == ".")
+        {
+            return null;
+        }
+
+        var escaped = normalized.Contains('[')
+            ? normalized.Replace("[", "[[]", StringComparison.Ordinal)
+            : normalized;
+
+        var pattern = isDirectory ? $"/{escaped}/" : $"/{escaped}";
+        return ValidateUserPattern(pattern, out _) ? pattern : null;
+    }
+
+    /// <summary>
+    /// Builds an extension exclusion pattern (e.g. "*.bak") for a regular file with an extension.
+    /// Returns null for directories, extensionless files, or dotfiles without a base name (e.g. ".env").
+    /// </summary>
+    public static string? BuildExtensionPattern(string? fileNameOrRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(fileNameOrRelativePath))
+        {
+            return null;
+        }
+
+        var normalized = fileNameOrRelativePath.Trim().Replace('\\', '/');
+        if (normalized.EndsWith('/'))
+        {
+            return null;
+        }
+
+        var lastSlash = normalized.LastIndexOf('/');
+        var fileName = lastSlash >= 0 ? normalized[(lastSlash + 1)..] : normalized;
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        var baseName = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+        if (string.IsNullOrEmpty(baseName) || string.IsNullOrEmpty(ext) || ext == ".")
+        {
+            return null;
+        }
+
+        if (ext.IndexOfAny(['/', '\\', '*', '?', '[', ']', '\r', '\n']) >= 0 || ext.Any(char.IsWhiteSpace))
+        {
+            return null;
+        }
+
+        var pattern = $"*{ext}";
+        return ValidateUserPattern(pattern, out _) ? pattern : null;
+    }
+
     private static GitIgnoreScope? TryLoadGitIgnoreScope(
         string dirFullPath,
         string baseRelativePath,

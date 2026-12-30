@@ -860,4 +860,131 @@
         <Setter Property="Background" Value="{StaticResource Win98HighlightBrush}" />
     </Style>
 
+    <!-- ==================== Windows 98 ContextMenu & MenuItem ==================== -->
+    <Style x:Key="Win98MenuSeparatorStyle" TargetType="Separator">
+        <Setter Property="Margin" Value="2,3" />
+        <Setter Property="Height" Value="2" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Separator">
+                    <Border Height="2"
+                            BorderBrush="{StaticResource Win98ShadowBrush}"
+                            BorderThickness="0,1,0,0"
+                            Background="{StaticResource Win98HighlightBrush}" />
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="Win98ContextMenuStyle" TargetType="ContextMenu">
+        <Setter Property="Background" Value="{StaticResource Win98FaceBrush}" />
+        <Setter Property="Foreground" Value="{StaticResource Win98TextBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource AppUiFontFamily}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="TextOptions.TextFormattingMode" Value="Display" />
+        <Setter Property="TextOptions.TextRenderingMode" Value="ClearType" />
+        <Setter Property="HasDropShadow" Value="False" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContextMenu">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                            BorderThickness="0,0,1,1">
+                        <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                                BorderThickness="1,1,0,0">
+                            <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                    BorderThickness="0,0,1,1">
+                                <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                        BorderThickness="1,1,0,0"
+                                        Padding="2">
+                                    <StackPanel IsItemsHost="True"
+                                                KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                </Border>
+                            </Border>
+                        </Border>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="Win98MenuItemStyle" TargetType="MenuItem">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{StaticResource Win98TextBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource AppUiFontFamily}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Padding" Value="10,4,14,4" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="MenuItem">
+                    <Grid>
+                        <Border x:Name="ItemBorder"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter x:Name="HeaderPresenter"
+                                                  Grid.Column="0"
+                                                  ContentSource="Header"
+                                                  VerticalAlignment="Center"
+                                                  RecognizesAccessKey="False" />
+                                <Path x:Name="SubmenuArrow"
+                                      Grid.Column="1"
+                                      Margin="14,0,-4,0"
+                                      VerticalAlignment="Center"
+                                      Data="M 0,0 L 4,3.5 L 0,7 Z"
+                                      Fill="{TemplateBinding Foreground}"
+                                      Visibility="Collapsed" />
+                            </Grid>
+                        </Border>
+                        <Popup x:Name="PART_Popup"
+                               AllowsTransparency="False"
+                               Focusable="False"
+                               IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                               Placement="Right"
+                               HorizontalOffset="-2"
+                               VerticalOffset="-3"
+                               PopupAnimation="None">
+                            <Border Background="{StaticResource Win98FaceBrush}"
+                                    BorderBrush="{StaticResource Win98DarkShadowBrush}"
+                                    BorderThickness="0,0,1,1">
+                                <Border BorderBrush="{StaticResource Win98HighlightBrush}"
+                                        BorderThickness="1,1,0,0">
+                                    <Border BorderBrush="{StaticResource Win98ShadowBrush}"
+                                            BorderThickness="0,0,1,1">
+                                        <Border BorderBrush="{StaticResource Win98FaceLightBrush}"
+                                                BorderThickness="1,1,0,0"
+                                                Padding="2">
+                                            <StackPanel IsItemsHost="True"
+                                                        KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                        </Border>
+                                    </Border>
+                                </Border>
+                            </Border>
+                        </Popup>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="Role" Value="SubmenuHeader">
+                            <Setter TargetName="SubmenuArrow" Property="Visibility" Value="Visible" />
+                        </Trigger>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="ItemBorder" Property="Background" Value="{StaticResource Win98SelectionBrush}" />
+                            <Setter Property="Foreground" Value="{StaticResource Win98HighlightBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="{StaticResource Win98DisabledTextBrush}" />
+                            <Setter TargetName="ItemBorder" Property="Background" Value="Transparent" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
 </ResourceDictionary>

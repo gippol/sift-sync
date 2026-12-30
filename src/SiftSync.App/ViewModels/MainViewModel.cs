@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using SiftSync.Core.Models;
@@ -322,6 +323,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand AddPresetPatternCommand { get; }
     public RelayCommand ResetExcludePatternsCommand { get; }
     public RelayCommand ClearLogsCommand { get; }
+    public AsyncRelayCommand SyncNodeCommand { get; }
+    public RelayCommand ExcludeNodePathCommand { get; }
+    public RelayCommand ExcludeNodeExtensionCommand { get; }
+    public RelayCommand OpenNodeSourceInExplorerCommand { get; }
+    public RelayCommand OpenNodeDestinationInExplorerCommand { get; }
+    public RelayCommand CopyNodeRelativePathCommand { get; }
 
     public MainViewModel(ProfileStore? store = null)
     {
@@ -352,6 +359,28 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AddPresetPatternCommand = new RelayCommand(AddPresetPattern, p => SelectedProfile is not null && p is string);
         ResetExcludePatternsCommand = new RelayCommand(ResetExcludePatterns, () => SelectedProfile is not null);
         ClearLogsCommand = new RelayCommand(() => Logs.Clear());
+        SyncNodeCommand = new AsyncRelayCommand(
+            SyncNodeAsync,
+            p => SelectedProfile is not null &&
+                 !_profilesInReverseReview.ContainsKey(SelectedProfile.Id) &&
+                 p is FileNodeViewModel node &&
+                 node.CanSyncNode,
+            OnCommandException);
+        ExcludeNodePathCommand = new RelayCommand(
+            ExcludeNodePath,
+            p => SelectedProfile is not null && p is FileNodeViewModel node && node.CanExcludePath);
+        ExcludeNodeExtensionCommand = new RelayCommand(
+            ExcludeNodeExtension,
+            p => SelectedProfile is not null && p is FileNodeViewModel node && node.CanExcludeExtension);
+        OpenNodeSourceInExplorerCommand = new RelayCommand(
+            OpenNodeSourceInExplorer,
+            p => SelectedProfile is not null && p is FileNodeViewModel);
+        OpenNodeDestinationInExplorerCommand = new RelayCommand(
+            OpenNodeDestinationInExplorer,
+            CanOpenNodeDestination);
+        CopyNodeRelativePathCommand = new RelayCommand(
+            CopyNodeRelativePath,
+            p => p is FileNodeViewModel node && !string.IsNullOrEmpty(node.RelativePath));
 
         foreach (var profile in _settings.Profiles)
         {
@@ -931,7 +960,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task SynchronizeProfileAsync(ProfileItemViewModel profileVm, bool triggeredByAutoWatch)
+    private async Task SynchronizeProfileAsync(
+        ProfileItemViewModel profileVm,
+        bool triggeredByAutoWatch,
+        string? scopeRelativePath = null)
     {
         if (_disposed || _profilesInReverseReview.ContainsKey(profileVm.Id)) return;
 
@@ -969,7 +1001,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 trackedBusy = true;
                 if (SelectedProfile?.Id == profileVm.Id)
                 {
-                    StatusMessage = $"同期中: {profileVm.Name}...";
+                    StatusMessage = string.IsNullOrEmpty(scopeRelativePath)
+                        ? $"同期中: {profileVm.Name}..."
+                        : $"個別同期中: {scopeRelativePath}...";
                     OnPropertyChanged(nameof(ActiveWatchStateLabel));
                 }
                 RaiseAggregateStateChanged();
@@ -977,14 +1011,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             if (!stillExists) return;
 
-            var syncResult = await Task.Run(() => _engine.SynchronizeAsync(syncSnapshot, otherSnapshots, ct), ct);
+            var syncResult = await Task.Run(
+                () => string.IsNullOrEmpty(scopeRelativePath)
+                    ? _engine.SynchronizeAsync(syncSnapshot, otherSnapshots, ct)
+                    : _engine.SynchronizePathAsync(syncSnapshot, scopeRelativePath, otherSnapshots, ct),
+                ct);
 
             // Re-capture latest selection snapshot for post-scan so any checkbox click during sync is reflected
             SyncProfile postScanSnapshot = null!;
             List<SyncProfile> postOtherSnapshots = [];
             await _dispatcher.InvokeAsync(() =>
             {
-                if (syncResult.ErrorCount == 0 && !syncResult.BlockedBySafetyCheck)
+                if (string.IsNullOrEmpty(scopeRelativePath) && syncResult.ErrorCount == 0 && !syncResult.BlockedBySafetyCheck)
                 {
                     profileVm.Profile.LastSyncedAt = syncSnapshot.LastSyncedAt;
                 }
@@ -1017,9 +1055,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 {
                     RebuildTreePreservingExpansion(profileVm.Id, postScan.RootNodes);
                     NotifyActiveProfilePropertiesChanged();
+                    var label = string.IsNullOrEmpty(scopeRelativePath) ? "同期完了" : $"個別同期完了 ({scopeRelativePath})";
                     StatusMessage = syncResult.BlockedBySafetyCheck
                         ? $"安全チェックにより停止: {syncResult.SafetyErrorMessage}"
-                        : $"同期完了 (コピー: {syncResult.CopiedCount} / 削除: {syncResult.DeletedCount} / エラー: {syncResult.ErrorCount})";
+                        : $"{label} (コピー: {syncResult.CopiedCount} / 削除: {syncResult.DeletedCount} / エラー: {syncResult.ErrorCount})";
                 }
 
                 RaiseAggregateStateChanged();
@@ -1201,6 +1240,166 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         foreach (var pattern in SelectedProfile.Profile.ExcludePatterns)
         {
             ExcludePatterns.Add(pattern);
+        }
+    }
+
+    private async Task SyncNodeAsync(object? parameter)
+    {
+        if (_disposed ||
+            SelectedProfile is not { } profileVm ||
+            _profilesInReverseReview.ContainsKey(profileVm.Id) ||
+            parameter is not FileNodeViewModel node ||
+            !node.CanSyncNode)
+        {
+            return;
+        }
+
+        // If the target file or folder is currently unchecked, select it so it is synced and won't be pruned as an orphan
+        var shouldSelect = node.IsDirectory ? node.IsChecked == false : node.IsChecked != true;
+        if (shouldSelect)
+        {
+            SelectionResolver.SetSelection(profileVm.Profile, node.RelativePath, true);
+            SaveSettings();
+        }
+
+        await SynchronizeProfileAsync(profileVm, triggeredByAutoWatch: false, scopeRelativePath: node.RelativePath);
+    }
+
+    private void ExcludeNodePath(object? parameter)
+    {
+        if (SelectedProfile is not { } profileVm || parameter is not FileNodeViewModel node)
+        {
+            return;
+        }
+
+        var pattern = node.ExactExclusionPattern;
+        if (string.IsNullOrEmpty(pattern))
+        {
+            StatusMessage = "この項目に対する除外パターンを生成できませんでした。";
+            return;
+        }
+
+        var alreadyExists = profileVm.Profile.ExcludePatterns.Any(
+            p => string.Equals(p, pattern, StringComparison.OrdinalIgnoreCase));
+
+        if (AddPatternToActiveProfile(pattern))
+        {
+            if (alreadyExists)
+            {
+                StatusMessage = $"除外ルールはすでに登録されています: {pattern}";
+            }
+            else
+            {
+                StatusMessage = $"除外ルールを追加しました: {pattern}";
+                AddLog(profileVm.Id, profileVm.Name, SyncLogAction.Info, node.RelativePath, $"除外ルールを追加: {pattern}");
+            }
+        }
+    }
+
+    private void ExcludeNodeExtension(object? parameter)
+    {
+        if (SelectedProfile is not { } profileVm || parameter is not FileNodeViewModel node)
+        {
+            return;
+        }
+
+        var pattern = node.ExtensionExclusionPattern;
+        if (string.IsNullOrEmpty(pattern))
+        {
+            StatusMessage = "このファイルから拡張子除外パターンを生成できません。";
+            return;
+        }
+
+        var alreadyExists = profileVm.Profile.ExcludePatterns.Any(
+            p => string.Equals(p, pattern, StringComparison.OrdinalIgnoreCase));
+
+        if (AddPatternToActiveProfile(pattern))
+        {
+            if (alreadyExists)
+            {
+                StatusMessage = $"除外ルールはすでに登録されています: {pattern}";
+            }
+            else
+            {
+                StatusMessage = $"拡張子の除外ルールを追加しました: {pattern}";
+                AddLog(profileVm.Id, profileVm.Name, SyncLogAction.Info, node.RelativePath, $"除外ルールを追加: {pattern}");
+            }
+        }
+    }
+
+    private void OpenNodeSourceInExplorer(object? parameter)
+    {
+        if (SelectedProfile is not { } profileVm || parameter is not FileNodeViewModel node)
+        {
+            return;
+        }
+
+        if (!PathNormalizer.TryNormalizeFullPath(profileVm.SourcePath, out var sourceRoot, out _) ||
+            !PathNormalizer.TryCombineUnderRoot(sourceRoot, node.RelativePath, out var targetPath))
+        {
+            StatusMessage = "同期元パスが無効です。";
+            return;
+        }
+
+        OpenPathInExplorer(
+            sourceRoot,
+            targetPath,
+            node.IsDirectory,
+            "同期元のファイルまたはフォルダが見つかりません。");
+    }
+
+    private bool CanOpenNodeDestination(object? parameter)
+    {
+        if (SelectedProfile is not { } profileVm || parameter is not FileNodeViewModel node || node.IsExcludedByRule)
+        {
+            return false;
+        }
+
+        if (!PathNormalizer.TryNormalizeFullPath(profileVm.DestinationPath, out var destRoot, out _) ||
+            !PathNormalizer.TryCombineUnderRoot(destRoot, node.RelativePath, out var targetPath))
+        {
+            return false;
+        }
+
+        return node.IsDirectory ? Directory.Exists(targetPath) : File.Exists(targetPath);
+    }
+
+    private void OpenNodeDestinationInExplorer(object? parameter)
+    {
+        if (SelectedProfile is not { } profileVm || parameter is not FileNodeViewModel node)
+        {
+            return;
+        }
+
+        if (!PathNormalizer.TryNormalizeFullPath(profileVm.DestinationPath, out var destRoot, out _) ||
+            !PathNormalizer.TryCombineUnderRoot(destRoot, node.RelativePath, out var targetPath))
+        {
+            StatusMessage = "同期先パスが無効です。";
+            return;
+        }
+
+        OpenPathInExplorer(
+            destRoot,
+            targetPath,
+            node.IsDirectory,
+            "同期先にこの項目はまだ存在しません（未同期または除外対象です）。");
+    }
+
+    private void CopyNodeRelativePath(object? parameter)
+    {
+        if (parameter is not FileNodeViewModel node || string.IsNullOrEmpty(node.RelativePath))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(node.RelativePath);
+            StatusMessage = $"相対パスをコピーしました: {node.RelativePath}";
+        }
+        catch
+        {
+            StatusMessage = "クリップボードへのコピーに失敗しました。";
         }
     }
 
@@ -1412,6 +1611,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OpenDestinationFolderCommand.RaiseCanExecuteChanged();
         AddExcludePatternCommand.RaiseCanExecuteChanged();
         ResetExcludePatternsCommand.RaiseCanExecuteChanged();
+        RefreshNodeContextMenuCommands();
+    }
+
+    public void RefreshNodeContextMenuCommands()
+    {
+        SyncNodeCommand.RaiseCanExecuteChanged();
+        ExcludeNodePathCommand.RaiseCanExecuteChanged();
+        ExcludeNodeExtensionCommand.RaiseCanExecuteChanged();
+        OpenNodeSourceInExplorerCommand.RaiseCanExecuteChanged();
+        OpenNodeDestinationInExplorerCommand.RaiseCanExecuteChanged();
+        CopyNodeRelativePathCommand.RaiseCanExecuteChanged();
     }
 
     private void RaiseAggregateStateChanged()
@@ -1504,6 +1714,115 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             StatusMessage = "エクスプローラーの起動に失敗しました。";
         }
+    }
+
+    private void OpenPathInExplorer(string rootFullPath, string targetFullPath, bool isDirectory, string missingMessage)
+    {
+        if (!PathNormalizer.IsSubPathOf(targetFullPath, rootFullPath))
+        {
+            StatusMessage = "許可されたフォルダ外のパスは開けません。";
+            return;
+        }
+
+        var exists = isDirectory ? Directory.Exists(targetFullPath) : File.Exists(targetFullPath);
+        if (!exists)
+        {
+            StatusMessage = missingMessage;
+            return;
+        }
+
+        if (PathNormalizer.HasReparsePointInPathOrAncestors(targetFullPath) ||
+            !PathNormalizer.TryResolveRealPath(rootFullPath, out var realRoot) ||
+            !PathNormalizer.TryResolveRealPath(targetFullPath, out var realTarget))
+        {
+            StatusMessage = "安全のため、シンボリックリンク／ジャンクションまたは実体検証に失敗した項目は開けません。";
+            return;
+        }
+
+        if (!PathNormalizer.IsSamePath(realTarget, realRoot) && !PathNormalizer.IsSubPathOf(realTarget, realRoot))
+        {
+            StatusMessage = "安全のため、実体パスが基準フォルダ外を指す項目は開けません。";
+            return;
+        }
+
+        try
+        {
+            if (!isDirectory && TrySelectFileInExplorer(realTarget))
+            {
+                return;
+            }
+
+            var explorerPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "explorer.exe");
+
+            var psi = new ProcessStartInfo(explorerPath)
+            {
+                UseShellExecute = false
+            };
+
+            if (isDirectory)
+            {
+                if (!realTarget.Contains('"') && !realTarget.EndsWith('\\'))
+                {
+                    psi.Arguments = $"\"{realTarget}\"";
+                }
+                else
+                {
+                    psi.ArgumentList.Add(realTarget);
+                }
+            }
+            else if (!realTarget.Contains('"') && !realTarget.EndsWith('\\'))
+            {
+                psi.Arguments = $"/select,\"{realTarget}\"";
+            }
+            else
+            {
+                psi.ArgumentList.Add("/select,");
+                psi.ArgumentList.Add(realTarget);
+            }
+
+            using var _ = Process.Start(psi);
+        }
+        catch
+        {
+            StatusMessage = "エクスプローラーの起動に失敗しました。";
+        }
+    }
+
+    private static bool TrySelectFileInExplorer(string fileFullPath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        var pidl = NativeExplorerShell.ILCreateFromPathW(fileFullPath);
+        if (pidl == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            return NativeExplorerShell.SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0) >= 0;
+        }
+        finally
+        {
+            NativeExplorerShell.ILFree(pidl);
+        }
+    }
+
+    private static class NativeExplorerShell
+    {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        public static extern IntPtr ILCreateFromPathW(string pszPath);
+
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        public static extern void ILFree(IntPtr pidl);
+
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
     }
 
     private static string FormatBytes(long bytes)

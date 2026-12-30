@@ -1,5 +1,8 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using SiftSync.App.ViewModels;
 using SiftSync.App.Views;
 using SiftSync.Core.Models;
@@ -97,5 +100,37 @@ public partial class MainWindow : Window
             title,
             MessageBoxButton.OK,
             isWarning ? MessageBoxImage.Warning : MessageBoxImage.Information);
+    }
+
+    private void OnTreeNodeContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        _viewModel.RefreshNodeContextMenuCommands();
+    }
+
+    private void OnTreeViewPreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var treeViewItem = FindAncestorTreeViewItem(e.OriginalSource as DependencyObject);
+        if (treeViewItem is not null)
+        {
+            treeViewItem.IsSelected = true;
+            treeViewItem.Focus();
+        }
+    }
+
+    private static TreeViewItem? FindAncestorTreeViewItem(DependencyObject? current)
+    {
+        while (current is not null)
+        {
+            if (current is TreeViewItem item)
+            {
+                return item;
+            }
+
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+
+        return null;
     }
 }

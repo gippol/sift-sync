@@ -205,12 +205,47 @@ public sealed class SyncEngine
     }
 
     public Task<SyncResult> SynchronizeAsync(SyncProfile profile, CancellationToken ct = default)
-        => SynchronizeAsync(profile, otherProfiles: null, ct);
+        => SynchronizeCoreAsync(profile, otherProfiles: null, normalizedScope: null, ct);
 
-    public async Task<SyncResult> SynchronizeAsync(
+    public Task<SyncResult> SynchronizeAsync(
         SyncProfile profile,
         IEnumerable<SyncProfile>? otherProfiles,
         CancellationToken ct = default)
+        => SynchronizeCoreAsync(profile, otherProfiles, normalizedScope: null, ct);
+
+    public Task<SyncResult> SynchronizePathAsync(
+        SyncProfile profile,
+        string scopeRelativePath,
+        IEnumerable<SyncProfile>? otherProfiles = null,
+        CancellationToken ct = default)
+    {
+        if (!PathNormalizer.TryNormalizeSafeRelativePath(scopeRelativePath, out var normalizedScope))
+        {
+            var blocked = new SyncResult
+            {
+                BlockedBySafetyCheck = true,
+                SafetyErrorMessage = "不正な相対パスが指定されたため同期をブロックしました。"
+            };
+            blocked.Logs.Add(new SyncLogEntry
+            {
+                ProfileId = profile.Id,
+                ProfileName = profile.Name,
+                Action = SyncLogAction.Error,
+                RelativePath = scopeRelativePath ?? string.Empty,
+                Message = blocked.SafetyErrorMessage
+            });
+            return Task.FromResult(blocked);
+        }
+
+        var effectiveScope = normalizedScope == "." ? null : normalizedScope;
+        return SynchronizeCoreAsync(profile, otherProfiles, effectiveScope, ct);
+    }
+
+    private async Task<SyncResult> SynchronizeCoreAsync(
+        SyncProfile profile,
+        IEnumerable<SyncProfile>? otherProfiles,
+        string? normalizedScope,
+        CancellationToken ct)
     {
         var syncResult = new SyncResult();
         var validation = ValidatePaths(profile, otherProfiles);
@@ -287,6 +322,12 @@ public sealed class SyncEngine
 
         var filesToCopy = new List<FileTreeNode>();
         CollectFilesToCopy(scan.RootNodes, filesToCopy);
+        if (!string.IsNullOrEmpty(normalizedScope))
+        {
+            filesToCopy = filesToCopy
+                .Where(f => PathNormalizer.IsSameOrDescendantRelative(f.RelativePath, normalizedScope))
+                .ToList();
+        }
 
         foreach (var fileNode in filesToCopy)
         {
@@ -340,9 +381,17 @@ public sealed class SyncEngine
             }
         }
 
-        if (profile.CleanOrphansInDestination && scan.Summary.OrphanRelativePaths.Count > 0)
+        var orphansToDelete = profile.CleanOrphansInDestination
+            ? (string.IsNullOrEmpty(normalizedScope)
+                ? scan.Summary.OrphanRelativePaths
+                : scan.Summary.OrphanRelativePaths
+                    .Where(p => PathNormalizer.IsSameOrDescendantRelative(p, normalizedScope))
+                    .ToList())
+            : [];
+
+        if (orphansToDelete.Count > 0)
         {
-            foreach (var orphanRel in scan.Summary.OrphanRelativePaths)
+            foreach (var orphanRel in orphansToDelete)
             {
                 ct.ThrowIfCancellationRequested();
 
@@ -383,11 +432,24 @@ public sealed class SyncEngine
                 }
             }
 
-            PruneEmptyDirectories(destRoot, depth: 0, ct);
+            if (string.IsNullOrEmpty(normalizedScope))
+            {
+                PruneEmptyDirectories(destRoot, depth: 0, ct);
+            }
+            else if (PathNormalizer.TryCombineUnderRoot(destRoot, normalizedScope, out var scopedDestPath))
+            {
+                if (Directory.Exists(scopedDestPath) &&
+                    !PathNormalizer.HasReparsePointInPathOrAncestors(scopedDestPath))
+                {
+                    PruneEmptyDirectories(scopedDestPath, depth: 0, ct);
+                }
+
+                PruneEmptyAncestorsUpToRoot(destRoot, scopedDestPath, ct);
+            }
         }
 
         syncResult.CompletedAt = DateTimeOffset.Now;
-        if (syncResult.ErrorCount == 0)
+        if (syncResult.ErrorCount == 0 && string.IsNullOrEmpty(normalizedScope))
         {
             profile.LastSyncedAt = syncResult.CompletedAt;
         }
@@ -399,7 +461,10 @@ public sealed class SyncEngine
                 ProfileId = profile.Id,
                 ProfileName = profile.Name,
                 Action = SyncLogAction.Info,
-                Message = "すべての選択済みファイルは最新です"
+                RelativePath = normalizedScope ?? string.Empty,
+                Message = string.IsNullOrEmpty(normalizedScope)
+                    ? "すべての選択済みファイルは最新です"
+                    : "対象項目は最新です"
             });
         }
 
@@ -1954,6 +2019,54 @@ public sealed class SyncEngine
             {
                 // Ignore transient errors pruning empty directories
             }
+        }
+    }
+
+    private static void PruneEmptyAncestorsUpToRoot(string destRoot, string scopedDestPath, CancellationToken ct)
+    {
+        var current = Directory.Exists(scopedDestPath)
+            ? scopedDestPath
+            : Path.GetDirectoryName(scopedDestPath);
+
+        var depth = 0;
+        while (!string.IsNullOrEmpty(current) &&
+               depth < MaxDirectoryDepth &&
+               PathNormalizer.IsSubPathOf(current, destRoot))
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (!Directory.Exists(current) || PathNormalizer.HasReparsePointInPathOrAncestors(current))
+            {
+                break;
+            }
+
+            try
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    break;
+                }
+
+                if (Directory.EnumerateFileSystemEntries(current).Any())
+                {
+                    break;
+                }
+
+                Directory.Delete(current, recursive: false);
+            }
+            catch
+            {
+                break;
+            }
+
+            var parent = Path.GetDirectoryName(current);
+            if (string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            current = parent;
+            depth++;
         }
     }
 }
